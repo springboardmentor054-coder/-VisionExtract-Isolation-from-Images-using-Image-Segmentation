@@ -1,0 +1,18 @@
+services:
+  - type: web
+    name: visionextract-api
+    env: docker
+    dockerfilePath: ./backend/Dockerfile
+    plan: free
+    envVars:
+      - key: VISIONEXTRACT_PUBLIC_DEPLOYMENT_MODE
+        value: "true"
+      - key: VISIONEXTRACT_DEBUG
+        value: "false"
+      - key: VISIONEXTRACT_API_AUTH_TOKEN
+        sync: false
+      - key: VISIONEXTRACT_SESSION_SECRET
+        generateValue: true
+      - key: VISIONEXTRACT_CORS_ALLOW_ORIGINS
+        sync: false
+    healthCheckPath: /api/v1/system/health

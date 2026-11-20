@@ -5,9 +5,12 @@ import torch.optim as optim
 from torch.utils.data import DataLoader, random_split
 from pycocotools.coco import COCO
 
-# Redirect PyTorch and XDG caches to E: drive
-os.environ['TORCH_HOME'] = r'E:\torch_cache'
-os.environ['XDG_CACHE_HOME'] = r'E:\torch_cache'
+# Configure portable local cache directory
+_project_root = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
+_cache_dir = os.path.join(_project_root, ".cache", "torch")
+os.makedirs(_cache_dir, exist_ok=True)
+os.environ.setdefault("TORCH_HOME", _cache_dir)
+os.environ.setdefault("XDG_CACHE_HOME", os.path.join(_project_root, ".cache"))
 import sys
 
 # Ensure src directory is in path

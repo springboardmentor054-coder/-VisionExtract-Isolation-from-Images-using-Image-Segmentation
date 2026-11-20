@@ -10,9 +10,12 @@ from pycocotools.coco import COCO
 from dataset import CocoSegmentationDataset, get_train_transforms, get_val_transforms
 from model import UNet
 
-# 0. Environment Setup 
-os.environ['TORCH_HOME'] = r'E:\torch_cache'
-os.environ['XDG_CACHE_HOME'] = r'E:\torch_cache'
+# 0. Environment Setup (portable workspace cache)
+_project_root = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
+_cache_dir = os.path.join(_project_root, ".cache", "torch")
+os.makedirs(_cache_dir, exist_ok=True)
+os.environ.setdefault("TORCH_HOME", _cache_dir)
+os.environ.setdefault("XDG_CACHE_HOME", os.path.join(_project_root, ".cache"))
 
 
 class DiceLoss(nn.Module):

@@ -1,0 +1,30 @@
+services:
+  backend:
+    build:
+      context: .
+      dockerfile: backend/Dockerfile
+    ports:
+      - "8000:8000"
+    environment:
+      VISIONEXTRACT_PUBLIC_DEPLOYMENT_MODE: "true"
+      VISIONEXTRACT_DEBUG: "false"
+      VISIONEXTRACT_API_AUTH_TOKEN: "${VISIONEXTRACT_API_AUTH_TOKEN:?Set VISIONEXTRACT_API_AUTH_TOKEN}"
+      VISIONEXTRACT_SESSION_SECRET: "${VISIONEXTRACT_SESSION_SECRET:-}"
+      VISIONEXTRACT_CORS_ALLOW_ORIGINS: '["http://localhost:8080","http://127.0.0.1:8080"]'
+      VISIONEXTRACT_DATABASE_URL: "sqlite:///storage/visionextract.db"
+    volumes:
+      - visionextract_storage:/app/storage
+    restart: unless-stopped
+
+  frontend:
+    build:
+      context: .
+      dockerfile: frontend/Dockerfile
+    ports:
+      - "8080:80"
+    depends_on:
+      - backend
+    restart: unless-stopped
+
+volumes:
+  visionextract_storage:

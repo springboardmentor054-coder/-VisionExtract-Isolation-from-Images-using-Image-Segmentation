@@ -1,15 +1,15 @@
-import streamlit as st
 import os
-import torch
-import numpy as np
-from PIL import Image
-import cv2
 import sys
 import time
-import base64
+import cv2
+import numpy as np
+import streamlit as st
+import torch
+from PIL import Image
 
 # Ensure src directory is in path for local imports
-sys.path.append(os.path.dirname(__file__))
+if os.path.dirname(__file__) not in sys.path:
+    sys.path.insert(0, os.path.dirname(__file__))
 
 from inference import VisionExtractPipeline
 
@@ -17,20 +17,18 @@ from inference import VisionExtractPipeline
 st.set_page_config(
     page_title="VisionExtract AI",
     page_icon="🧩",
-    layout="wide"
+    layout="wide",
 )
 
-# --- Custom Styling & Theme ---
+
 def local_css():
-    st.markdown("""
+    st.markdown(
+        """
         <style>
-        /* Base Theme */
         .main {
             background-color: #050a1a;
             color: #e0e0e0;
         }
-        
-        /* Glassmorphism Card */
         .glass-card {
             background: rgba(255, 255, 255, 0.03);
             border-radius: 16px;
@@ -41,8 +39,6 @@ def local_css():
             padding: 24px;
             margin-bottom: 20px;
         }
-        
-        /* Gradient Title */
         .gradient-text {
             background: linear-gradient(90deg, #00d2ff, #915aff);
             -webkit-background-clip: text;
@@ -51,14 +47,11 @@ def local_css():
             font-size: 3.5rem;
             margin-bottom: 0px;
         }
-        
         .sub-text {
             color: #8892b0;
             font-size: 1.1rem;
             margin-bottom: 30px;
         }
-        
-        /* Metric Styling */
         .metric-box {
             background: rgba(145, 90, 255, 0.1);
             border-radius: 12px;
@@ -67,27 +60,21 @@ def local_css():
             text-align: center;
             box-shadow: 0 0 10px rgba(145, 90, 255, 0.1);
         }
-        
         .metric-value {
             font-size: 1.5rem;
             font-weight: 700;
             color: #915aff;
             display: block;
         }
-        
         .metric-label {
             font-size: 0.8rem;
             color: #8892b0;
             text-transform: uppercase;
             letter-spacing: 1px;
         }
-        
-        /* Sidebar Polish */
         .stSidebar {
             background-color: #030712 !important;
         }
-        
-        /* Button Polish */
         div.stButton > button:first-child {
             background: linear-gradient(90deg, #00d2ff, #915aff);
             color: white;
@@ -103,21 +90,34 @@ def local_css():
             box-shadow: 0 4px 15px rgba(145, 90, 255, 0.4);
         }
         </style>
-    """, unsafe_allow_html=True)
+    """,
+        unsafe_allow_html=True,
+    )
+
 
 local_css()
 
+
+@st.cache_resource
+def load_pipeline(model_path: str, device: str, image_size: int) -> VisionExtractPipeline:
+    return VisionExtractPipeline(model_path=model_path, device=device, image_size=image_size)
+
+
 def main():
-    # --- Sidebar ---
-    st.sidebar.image("docs/images/banner.png", use_container_width=True)
+    if os.path.exists("docs/images/banner.png"):
+        st.sidebar.image("docs/images/banner.png", use_container_width=True)
     st.sidebar.markdown("### ⚙️ Engine Control")
-    
+
     checkpoint_dir = "checkpoints"
     available_checkpoints = []
     if os.path.exists(checkpoint_dir):
         checkpoints = [f for f in os.listdir(checkpoint_dir) if f.endswith(".pth")]
-        # Sort to put best_model.pth first, then epoch-descending
-        checkpoints.sort(key=lambda x: (x != "best_model.pth", -int(x.split('_')[-1].split('.')[0]) if 'epoch' in x else 0))
+        checkpoints.sort(
+            key=lambda x: (
+                x != "best_model.pth",
+                -int(x.split("_")[-1].split(".")[0]) if "epoch" in x else 0,
+            )
+        )
         available_checkpoints = checkpoints
 
     if available_checkpoints:
@@ -128,161 +128,180 @@ def main():
         st.sidebar.error("⚠️ No models detected.")
         model_path = None
 
-    device = st.sidebar.select_slider("Computation Device", 
-        options=["cpu", "cuda"] if torch.cuda.is_available() else ["cpu"])
-    
+    device = st.sidebar.select_slider(
+        "Computation Device",
+        options=["cpu", "cuda"] if torch.cuda.is_available() else ["cpu"],
+        value="cuda" if torch.cuda.is_available() else "cpu",
+    )
+
+    image_size = st.sidebar.select_slider(
+        "Inference Resolution",
+        options=[256, 384, 512],
+        value=256,
+    )
+
+    refinement_intensity = st.sidebar.slider(
+        "Edge Refinement Intensity", min_value=0.0, max_value=1.0, value=0.6, step=0.1
+    )
+
     st.sidebar.markdown("---")
     st.sidebar.markdown("### 🖼️ Background Style")
     bg_options = {
+        "Transparent (RGBA)": "transparent",
         "Deep Black": "black",
         "Modern Office": "docs/images/backgrounds/office.png",
         "Lush Nature": "docs/images/backgrounds/nature.png",
         "Photo Studio": "docs/images/backgrounds/studio.png",
-        "Soft Blur": "blur"
+        "Soft Blur": "blur",
     }
     selected_bg = st.sidebar.selectbox("Virtual Background", list(bg_options.keys()))
-    
+
     st.sidebar.markdown("---")
     st.sidebar.markdown("### 🔬 Architecture: ResNet-UNet")
-    st.sidebar.caption("High-performance segmentation with pre-trained ResNet34 backbone for precise subject isolation.")
+    st.sidebar.caption(
+        "ResNet34 encoder + UNet decoder. Recorded COCO Validation IoU: 0.6299 (Epoch 107)."
+    )
 
-    # --- Header ---
     st.markdown('<h1 class="gradient-text">VisionExtract AI</h1>', unsafe_allow_html=True)
-    st.markdown('<p class="sub-text">Intelligent Subject Isolation & Background Extraction</p>', unsafe_allow_html=True)
+    st.markdown(
+        '<p class="sub-text">Intelligent Subject Isolation & Transparent RGBA Extraction</p>',
+        unsafe_allow_html=True,
+    )
 
-    # --- Tabs ---
     tab_extract, tab_tech = st.tabs(["✨ Extraction Engine", "📊 Technical Dashboard"])
 
     with tab_extract:
-        # --- Upload Logic ---
         st.markdown('<div class="glass-card">', unsafe_allow_html=True)
-        uploaded_files = st.file_uploader("Drop images here (Multiple supported)", type=["jpg", "jpeg", "png"], accept_multiple_files=True)
-        st.markdown('</div>', unsafe_allow_html=True)
-    
+        uploaded_files = st.file_uploader(
+            "Drop images here (Multiple supported)",
+            type=["jpg", "jpeg", "png"],
+            accept_multiple_files=True,
+        )
+        st.markdown("</div>", unsafe_allow_html=True)
+
         if uploaded_files:
             st.write(f"📂 **{len(uploaded_files)}** files queued for isolation.")
-            
-            # Action Bar
-            col_btn, col_spacer = st.columns([1, 4])
+
+            col_btn, _ = st.columns([1, 4])
             process_all = col_btn.button("✨ START EXTRACTION")
-            
+
             if process_all:
-                # Initialize Pipeline Once (Standard 256 mode)
-                pipeline = VisionExtractPipeline(model_path=model_path, device=device, image_size=256)
-                
-                def apply_background(img_np, mask_np, bg_type):
+                pipeline = load_pipeline(model_path, device, image_size)
+
+                def apply_background(img_np: np.ndarray, mask_np: np.ndarray, bg_key: str) -> np.ndarray:
                     h, w = img_np.shape[:2]
-                    if bg_type == "black":
+                    bg_mode = bg_options[bg_key]
+                    if bg_mode == "transparent":
+                        return pipeline.create_rgba_cutout(img_np, mask_np)
+                    elif bg_mode == "black":
                         return (img_np * mask_np[:, :, None]).astype(np.uint8)
-                    elif bg_type == "blur":
+                    elif bg_mode == "blur":
                         background = cv2.GaussianBlur(img_np, (21, 21), 0)
                     else:
-                        if os.path.exists(bg_options[bg_type]):
-                            background = cv2.imread(bg_options[bg_type])
+                        if os.path.exists(bg_mode):
+                            background = cv2.imread(bg_mode)
                             background = cv2.cvtColor(background, cv2.COLOR_BGR2RGB)
                             background = cv2.resize(background, (w, h))
                         else:
                             return (img_np * mask_np[:, :, None]).astype(np.uint8)
-                    
-                    # Alpha Blending with soft-mask for smooth matting
+
                     mask_3d = mask_np[:, :, None]
                     blended = (img_np * mask_3d + background * (1 - mask_3d)).astype(np.uint8)
                     return blended
-    
-                # Progress handling
+
                 progress_bar = st.progress(0)
                 status_text = st.empty()
-                
-                # Grid Display
                 results_container = st.container()
-                
+
                 for i, uploaded_file in enumerate(uploaded_files):
                     start_time = time.time()
                     status_text.text(f"Processing: {uploaded_file.name}...")
-                    
-                    # Image Load
-                    image = Image.open(uploaded_file)
-                    temp_path = f"temp_{i}.png"
-                    image.save(temp_path)
-                    
+
                     try:
-                        # Standard Pipeline (No aggressive thinning)
-                        isolated_black, soft_mask = pipeline.full_pipeline(
-                            temp_path, 
-                            save=False, 
-                            display=False
+                        image = Image.open(uploaded_file).convert("RGB")
+                        img_rgb = np.array(image)
+
+                        _, soft_mask = pipeline.segment_array(
+                            img_rgb,
+                            custom_size=image_size,
+                            refinement=refinement_intensity > 0,
+                            refinement_intensity=refinement_intensity,
                         )
-                        
-                        # Apply selected background
-                        final_output = apply_background(np.array(image), soft_mask, selected_bg)
-                        
+
+                        final_output = apply_background(img_rgb, soft_mask, selected_bg)
                         inf_time = time.time() - start_time
-                        
-                        # Display Result Card
+
                         with results_container:
                             st.markdown('<div class="glass-card">', unsafe_allow_html=True)
                             st.markdown(f"#### 🏷️ Output: {uploaded_file.name}")
                             c1, c2, c3 = st.columns([1, 1, 0.5])
-                            
+
                             with c1:
                                 st.image(image, caption="Original", use_container_width=True)
                             with c2:
-                                st.image(final_output, caption=f"Result ({selected_bg})", use_container_width=True)
+                                st.image(
+                                    final_output,
+                                    caption=f"Result ({selected_bg})",
+                                    use_container_width=True,
+                                )
                             with c3:
-                                st.markdown(f"""
+                                st.markdown(
+                                    f"""
                                     <div class="metric-box">
                                         <span class="metric-value">⏱️ {inf_time:.2f}s</span>
                                         <span class="metric-label">Inference</span>
                                     </div>
-                                """, unsafe_allow_html=True)
-                                
+                                """,
+                                    unsafe_allow_html=True,
+                                )
+
                                 st.markdown("<br>", unsafe_allow_html=True)
-                                
-                                # Download
-                                buf = cv2.imencode('.png', cv2.cvtColor(final_output, cv2.COLOR_RGB2BGR))[1].tobytes()
+
+                                if final_output.shape[2] == 4:
+                                    encoded = cv2.imencode(
+                                        ".png", cv2.cvtColor(final_output, cv2.COLOR_RGBA2BGRA)
+                                    )[1].tobytes()
+                                else:
+                                    encoded = cv2.imencode(
+                                        ".png", cv2.cvtColor(final_output, cv2.COLOR_RGB2BGR)
+                                    )[1].tobytes()
+
+                                stem = os.path.splitext(uploaded_file.name)[0]
                                 st.download_button(
                                     label="Download PNG",
-                                    data=buf,
-                                    file_name=f"visionextract_{uploaded_file.name}",
+                                    data=encoded,
+                                    file_name=f"visionextract_{stem}.png",
                                     mime="image/png",
                                     key=f"dl_{i}",
-                                    use_container_width=True
+                                    use_container_width=True,
                                 )
-                            st.markdown('</div>', unsafe_allow_html=True)
-                            st.markdown("<br>", unsafe_allow_html=True)
-                            
+                            st.markdown("</div>", unsafe_allow_html=True)
                     except Exception as e:
                         st.error(f"Error on {uploaded_file.name}: {e}")
-                    finally:
-                        if os.path.exists(temp_path):
-                            os.remove(temp_path)
-                    
-                    # Update progress
-                    progress_bar.progress((i + 1) / len(uploaded_files))
-                
-                status_text.success("🎉 Batch Processing Complete!")
-                st.balloons()
 
-    # --- Technical Dashboard ---
+                    progress_bar.progress((i + 1) / len(uploaded_files))
+
+                status_text.success("🎉 Batch Processing Complete!")
+
     with tab_tech:
         st.markdown('<div class="glass-card">', unsafe_allow_html=True)
-        st.markdown("### 📊 Model Performance Metrics")
+        st.markdown("### 📊 Recorded Checkpoint Validation Metrics (`best_model.pth`)")
         m1, m2, m3, m4 = st.columns(4)
-        m1.metric("Avg. IoU", "0.621", "+0.02")
-        m2.metric("Dice Score", "0.756", "+0.01")
-        m3.metric("Pixel Accuracy", "90.2%", "+0.5%")
-        m4.metric("Inf. Speed", "0.15s", "-0.05s")
-        st.markdown('</div>', unsafe_allow_html=True)
-        
-        st.markdown('<div class="glass-card">', unsafe_allow_html=True)
-        st.markdown("### 🏗️ Architecture Overview")
-        st.info("**Encoder:** ResNet34 (ImageNet Pre-trained)\n\n**Decoder:** Symmetric UNet with skip-connections and Bilinear Upsampling.\n\n**Pipeline:** Standardized Aspect-Ratio Aware Inference (256px Base).")
-        st.markdown('</div>', unsafe_allow_html=True)
+        m1.metric("Validation IoU", "0.6299", "Epoch 107")
+        m2.metric("Validation Loss", "0.5219", "BCE + Dice")
+        m3.metric("Base Resolution", f"{image_size}px", "Aspect-Ratio Aware")
+        m4.metric("Output Format", "RGBA (4-Ch)", "Guided Filter Matting")
+        st.markdown("</div>", unsafe_allow_html=True)
 
         st.markdown('<div class="glass-card">', unsafe_allow_html=True)
-        st.markdown("### 🚀 Showcase Readiness")
-        st.success("- [x] Robust Multi-image Batch Processing\n- [x] Standard Linear Up-scaling Matting\n- [x] Dynamic Virtual Background Replacement\n- [x] Optimized Performance for Final Demo")
-        st.markdown('</div>', unsafe_allow_html=True)
+        st.markdown("### 🏗️ Architecture Overview")
+        st.info(
+            "**Encoder:** ResNet34\n\n"
+            "**Decoder:** Symmetric UNet with skip-connections and Bilinear Upsampling.\n\n"
+            "**Pipeline:** Aspect-Ratio Aware Inference with Guided Filter Edge Refinement and 4-channel RGBA Alpha Matting."
+        )
+        st.markdown("</div>", unsafe_allow_html=True)
+
 
 if __name__ == "__main__":
     main()
