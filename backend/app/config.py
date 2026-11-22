@@ -28,10 +28,14 @@ class Settings(BaseSettings):
         "http://localhost:3000",
     ]
     max_upload_size_bytes: int = 500 * 1024 * 1024  # 500 MB upload limit
+    max_active_queued_jobs: int = 0  # 0 = unlimited; set >0 in public demos (e.g. 5)
+    max_allowed_sampled_frames: int = 500  # Cap sampled frames per job (e.g. 24 on public CPU demos)
     allowed_video_extensions: tuple[str, ...] = (".mp4", ".mov", ".avi", ".mkv")
     api_auth_token: Optional[str] = None  # VISIONEXTRACT_API_AUTH_TOKEN: protects all mutating endpoints
     review_api_token: Optional[str] = None  # Legacy/alias reviewer token header support
     session_secret: Optional[str] = None  # HMAC key for HttpOnly session cookies
+    cookie_secure: Optional[bool] = None  # Override Secure flag on cookies (None -> auto public_deployment_mode)
+    hf_model_repo: Optional[str] = None  # Optional Hugging Face model repo ID for weight downloads
     public_deployment_mode: bool = False  # Fail closed on startup if True without token configured
     protect_exports_and_assets: bool = True  # Gate /exports/* and /assets/{id}/file when auth token is set
 
@@ -96,6 +100,7 @@ class Settings(BaseSettings):
             self.storage_dir / "verifications",
             self.storage_dir / "exports",
             self.outputs_dir / "verification",
+            self.project_root / ".cache" / "easyocr" / "user_network",
         ):
             subdir.mkdir(parents=True, exist_ok=True)
 

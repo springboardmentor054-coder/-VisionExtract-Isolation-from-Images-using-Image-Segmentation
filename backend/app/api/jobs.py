@@ -3,7 +3,9 @@ Video Upload, Job Lifecycle, Progress & Retry Endpoints (`backend/app/api/jobs.p
 """
 
 import hashlib
+import os
 from pathlib import Path
+import shutil
 from typing import Annotated, Any, Dict, List, Optional
 
 import cv2
@@ -108,8 +110,39 @@ async def upload_video(
     safe_name = sanitize_filename(original_name)
     ext = Path(safe_name).suffix.lower()
 
+    if int(max_sampled_frames) > int(settings.max_allowed_sampled_frames):
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=(
+                f"Requested max_sampled_frames ({max_sampled_frames}) exceeds configured cap "
+                f"({settings.max_allowed_sampled_frames})."
+            ),
+        )
+
+    if settings.max_active_queued_jobs > 0:
+        active_count = db.scalars(
+            select(VideoJob.id).where(
+                VideoJob.status.in_(
+                    [JobStatus.PENDING, JobStatus.VALIDATING, JobStatus.PROCESSING]
+                )
+            )
+        ).all()
+        if len(active_count) >= settings.max_active_queued_jobs:
+            raise HTTPException(
+                status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+                detail=(
+                    f"Processing queue is at public-demo capacity ({settings.max_active_queued_jobs} active jobs). "
+                    "Please retry once a queued job completes."
+                ),
+            )
+
     upload_dir = settings.storage_dir / "videos"
     upload_dir.mkdir(parents=True, exist_ok=True)
+    if shutil.disk_usage(upload_dir).free < 256 * 1024 * 1024:
+        raise HTTPException(
+            status_code=status.HTTP_507_INSUFFICIENT_STORAGE,
+            detail="Insufficient disk space available for video ingestion.",
+        )
     dest_path = (upload_dir / safe_name).resolve()
 
     hasher = hashlib.sha256()

@@ -1,0 +1,41 @@
+# VisionExtract V3 — CPU-Only Container Dependencies (Hugging Face Spaces / Linux Docker)
+# Matches verified GPU stack versions while using lightweight CPU PyTorch wheels instead of +cu121 (~2.5 GB smaller).
+--extra-index-url https://download.pytorch.org/whl/cpu
+torch==2.5.1
+torchvision==0.20.1
+torchaudio==2.5.1
+
+numpy==2.2.6
+opencv-python==4.13.0.92
+pillow==12.1.1
+albumentations==2.0.8
+albucore==0.0.24
+pycocotools==2.0.11
+scipy==1.15.3
+matplotlib==3.10.8
+tqdm==4.67.3
+psutil==7.2.2
+
+# Object Detection, Open-Vocab YOLOE, SAM 2.1, BoT-SORT & Local OCR
+ultralytics==8.4.215
+ultralytics-thop==2.2.5
+lap==0.5.14
+easyocr==1.7.2
+scikit-image==0.25.2
+python-bidi==0.6.12
+pyclipper==1.4.0
+shapely==2.1.2
+
+# Backend API, ORM, Database Migrations & Hub Downloads
+fastapi==0.162.5
+uvicorn==0.54.0
+starlette==1.7.0
+sqlalchemy==2.0.57
+alembic==1.20.1
+pydantic==2.12.5
+pydantic-settings==2.15.0
+python-multipart==0.0.32
+python-dotenv==1.2.4
+httpx==0.28.1
+requests==2.33.0
+huggingface-hub==0.28.1

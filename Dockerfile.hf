@@ -1,0 +1,83 @@
+# ==============================================================================
+# VisionExtract V3 — Unified Single-Container Dockerfile for Hugging Face Spaces
+# Serves React SPA (/) and FastAPI + V3 CPU Inference (/api/*) via Nginx on :7860
+# ==============================================================================
+
+FROM node:22-alpine AS frontend-builder
+WORKDIR /app/frontend
+COPY frontend/package*.json ./
+RUN npm ci
+COPY frontend/ .
+RUN npm run build
+
+FROM python:3.10-slim AS runtime
+
+ENV PYTHONDONTWRITEBYTECODE=1 \
+    PYTHONUNBUFFERED=1 \
+    TORCH_HOME=/app/.cache/torch \
+    XDG_CACHE_HOME=/app/.cache \
+    MPLCONFIGDIR=/app/.cache/matplotlib \
+    YOLO_CONFIG_DIR=/app/.cache/ultralytics \
+    NO_ALBUMENTATIONS_UPDATE=1 \
+    VISIONEXTRACT_PUBLIC_DEPLOYMENT_MODE=true \
+    VISIONEXTRACT_DEBUG=false \
+    VISIONEXTRACT_PROTECT_EXPORTS_AND_ASSETS=true \
+    VISIONEXTRACT_DETECTOR_MODE=coco_seg \
+    VISIONEXTRACT_YOLO_DEFAULT_CONF=0.20 \
+    VISIONEXTRACT_YOLO_DEFAULT_IOU=0.55 \
+    VISIONEXTRACT_DEFAULT_MAX_SAMPLED_FRAMES=24 \
+    VISIONEXTRACT_ENABLE_SAM2_REFINEMENT=true \
+    VISIONEXTRACT_ENABLE_OPENVOCAB_FALLBACK=true \
+    VISIONEXTRACT_OPENVOCAB_CONF_THRESHOLD=0.25 \
+    VISIONEXTRACT_ENABLE_V3_RECONCILIATION=true \
+    VISIONEXTRACT_MAX_UPLOAD_SIZE_BYTES=52428800 \
+    VISIONEXTRACT_MAX_ACTIVE_QUEUED_JOBS=5 \
+    VISIONEXTRACT_MAX_ALLOWED_SAMPLED_FRAMES=24
+
+WORKDIR /app
+
+# System packages: OpenCV shared libs + Nginx reverse proxy + curl for healthchecks
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    nginx \
+    curl \
+    libgl1 \
+    libglib2.0-0 \
+    libsm6 \
+    libxext6 \
+    libxrender-dev \
+    && rm -rf /var/lib/apt/lists/*
+
+COPY requirements-cpu.txt .
+RUN pip install --no-cache-dir --upgrade pip \
+    && pip install --no-cache-dir -r requirements-cpu.txt
+
+COPY alembic.ini .
+COPY src/ ./src/
+COPY backend/ ./backend/
+COPY --from=frontend-builder /app/frontend/dist /app/frontend_dist
+COPY nginx.hf.conf /etc/nginx/nginx.hf.conf
+COPY deploy/hf_entrypoint.sh /app/deploy/hf_entrypoint.sh
+RUN chmod +x /app/deploy/hf_entrypoint.sh
+
+# Pre-bake Ultralytics V3 checkpoints (yolo11s-seg, yoloe-11s-seg, sam2.1_b) & EasyOCR English weights.
+# Optional build-args allow baking best_model.pth & yoloe_targeted_fallback_pe.pt into the image directly;
+# otherwise deploy/hf_entrypoint.sh fetches them at startup via Space env vars VISIONEXTRACT_HF_MODEL_REPO / URLs.
+ARG VISIONEXTRACT_HF_MODEL_REPO=""
+ARG VISIONEXTRACT_BEST_MODEL_URL=""
+ARG VISIONEXTRACT_YOLOE_PE_URL=""
+RUN mkdir -p /app/checkpoints /app/storage/videos /app/storage/frames /app/storage/crops /app/storage/cutouts_rgba /app/storage/masks /app/storage/verifications /app/storage/exports /app/outputs/verification /app/.cache/easyocr/user_network /app/.cache/ultralytics /app/.cache/torch /app/.cache/matplotlib /app/logs \
+    && VISIONEXTRACT_HF_MODEL_REPO="${VISIONEXTRACT_HF_MODEL_REPO}" \
+       VISIONEXTRACT_BEST_MODEL_URL="${VISIONEXTRACT_BEST_MODEL_URL}" \
+       VISIONEXTRACT_YOLOE_PE_URL="${VISIONEXTRACT_YOLOE_PE_URL}" \
+       python backend/scripts/prepare_v3_checkpoints.py --download-missing --include-easyocr --allow-missing-external
+
+# Hugging Face Spaces executes containers under non-root UID 1000
+RUN groupadd -g 1000 appuser || true \
+    && useradd -m -u 1000 -g 1000 appuser || true \
+    && chown -R 1000:1000 /app /etc/nginx/nginx.hf.conf \
+    && chmod -R a+rwX /app/storage /app/.cache /app/checkpoints /app/outputs /app/logs
+
+USER 1000
+EXPOSE 7860
+
+ENTRYPOINT ["/app/deploy/hf_entrypoint.sh"]

@@ -440,4 +440,35 @@ describe('VisionExtract Frontend Critical Components & Contracts', () => {
     expect(await screen.findByText(/COMPATIBLE_PROXY/i)).toBeInTheDocument();
     expect(screen.getByText(/Simultaneous frames/i)).toBeInTheDocument();
   });
+
+  it('initializes UploadPage and API upload defaults aligned with backend inference settings (4.0 fps, 24 frames, 0.20 conf)', async () => {
+    vi.spyOn(apiClient, 'listJobs').mockResolvedValue([]);
+    vi.spyOn(apiClient, 'getSystemHealth').mockResolvedValue({
+      status: 'ok',
+      service: 'VisionExtract',
+      version: '3.0.0',
+      cuda_available: true,
+      gpu_name: 'NVIDIA GeForce RTX 4050 Laptop GPU',
+      resnet_unet_checkpoint_exists: true,
+      resnet_unet_recorded_val_iou: 0.6299,
+      yolo_checkpoint_exists: true,
+      retail_detector_checkpoint_exists: true,
+      detector_mode: 'coco_seg',
+      worker_id: 'w1',
+      worker_running: true,
+      review_auth_enforced: false,
+      pretrained_detector_limitations: 'COCO only',
+    });
+
+    wrapWithProviders(<UploadPage />);
+    expect(await screen.findByText(/Video Ingestion & Processing Workspace/i)).toBeInTheDocument();
+
+    const fpsInput = screen.getByLabelText(/Sampling Rate \(FPS\)/i) as HTMLInputElement;
+    const framesInput = screen.getByLabelText(/Max Sampled Frames/i) as HTMLInputElement;
+    const confInput = screen.getByLabelText(/Detection Confidence/i) as HTMLInputElement;
+
+    expect(Number(fpsInput.value)).toBe(4.0);
+    expect(Number(framesInput.value)).toBe(24);
+    expect(Number(confInput.value)).toBe(0.20);
+  });
 });

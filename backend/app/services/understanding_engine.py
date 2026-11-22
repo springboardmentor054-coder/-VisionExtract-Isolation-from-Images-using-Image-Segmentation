@@ -35,8 +35,6 @@ import torch
 
 from backend.app.config import settings
 
-from backend.app.config import settings
-
 logger = logging.getLogger(__name__)
 
 # Calibrated CIELAB reference centers for deterministic foreground color naming
@@ -142,7 +140,94 @@ GENERIC_PACKAGING_STOPWORDS = {
     "pack",
     "pcs",
     "count",
+    "water",
+    "waler",
+    "spring",
+    "sparkling",
+    "sparkl",
+    "mineral",
+    "drinking",
+    "pure",
+    "fresh",
+    "everyday",
+    "value",
+    "yalue",
+    "quality",
+    "choice",
+    "select",
+    "premium",
+    "product",
+    "bottle",
+    "cup",
+    "mug",
+    "glass",
+    "brand",
 }
+
+OCR_SUFFIX_FRAGMENTS = {
+    "ling",
+    "ing",
+    "tion",
+    "sion",
+    "ment",
+    "ness",
+    "able",
+    "ible",
+    "ated",
+    "ting",
+    "ring",
+    "king",
+}
+
+
+def _has_ocr_case_jitter(token: str) -> bool:
+    """
+    Detect internal OCR capitalization jitter typical of corrupted glyph recognition
+    (e.g. 'GiRINDA', 'GiRINda', 'TaeM') where lowercase characters are followed by
+    uppercase characters or uppercase blocks appear after lowercase runs.
+    Valid packaging brand typography is either ALL-UPPERCASE ('APEX', 'VERDE', 'OFF')
+    or clean TitleCase ('Mirinda').
+    """
+    alpha = "".join(ch for ch in token if ch.isalpha())
+    if len(alpha) < 3:
+        return True
+    if alpha.isupper() or alpha.istitle():
+        return False
+    return True
+
+
+def _is_plausible_brand_token(
+    token: str,
+    all_observed_alpha_tokens: Optional[List[str]] = None,
+) -> bool:
+    """
+    Return True only if `token` is a complete, plausible brand word rather than a
+    lowercase fragment, common English suffix shard, generic packaging descriptor,
+    or case-jittered OCR corruption.
+    """
+    cleaned = token.strip("-'")
+    if len(cleaned) < 3:
+        return False
+    low = cleaned.lower()
+    if (
+        low in GENERIC_PACKAGING_STOPWORDS
+        or low in VARIANT_KEYWORDS
+        or low in OCR_SUFFIX_FRAGMENTS
+        or QUANTITY_REGEX.fullmatch(cleaned)
+    ):
+        return False
+    # Reject all-lowercase tokens (e.g. 'ling', 'buuds', 'aniea', 'sparkl') and case-jittered OCR garbles
+    if cleaned[0].islower() or _has_ocr_case_jitter(cleaned):
+        return False
+    # Reject short prefix/suffix fragments of longer words detected on the same product
+    if all_observed_alpha_tokens and len(low) <= 5:
+        for other in all_observed_alpha_tokens:
+            other_low = other.lower()
+            if len(other_low) >= len(low) + 2 and (
+                other_low.startswith(low) or other_low.endswith(low)
+            ):
+                return False
+    return True
 
 
 @dataclass
@@ -244,12 +329,16 @@ class ProductUnderstandingEngine:
             user_net_dir = model_dir / "user_network"
             model_dir.mkdir(parents=True, exist_ok=True)
             user_net_dir.mkdir(parents=True, exist_ok=True)
+            has_cached_easyocr = (
+                (model_dir / "craft_mlt_25k.pth").exists()
+                and (model_dir / "english_g2.pth").exists()
+            )
             self._reader = easyocr.Reader(
                 self.languages,
                 gpu=self.use_gpu,
                 model_storage_directory=str(model_dir),
                 user_network_directory=str(user_net_dir),
-                download_enabled=False,
+                download_enabled=not has_cached_easyocr,
                 verbose=False,
             )
             logger.info(f"Initialized EasyOCR Reader (languages={self.languages}, gpu={self.use_gpu})")
@@ -614,19 +703,28 @@ class ProductUnderstandingEngine:
                         (ean_match.group(1), item.confidence, item.source_observation_id, item.source_timestamp_sec)
                     )
 
-                # Brand candidate heuristics: alphabetic token >= 3 chars, not in stopwords/units, conf >= brand_min_confidence
+                # Brand candidate heuristics: complete brand token >= 3 chars, valid brand casing,
+                # not a generic descriptor/variant/unit/suffix fragment, conf >= brand_min_confidence
                 words = [
-                    w
+                    w.strip("-'")
                     for w in re.findall(r"[A-Za-z][A-Za-z0-9\-']{2,}", item.raw_text)
-                    if w.lower() not in GENERIC_PACKAGING_STOPWORDS
-                    and w.lower() not in VARIANT_KEYWORDS
-                    and not QUANTITY_REGEX.fullmatch(w)
+                    if _is_plausible_brand_token(w)
                 ]
                 if words and item.confidence >= self.brand_min_confidence:
                     cand_brand = words[0].strip()
                     per_obs_brands.append(
                         (cand_brand, item.confidence, item.source_observation_id, item.source_timestamp_sec)
                     )
+
+        # Post-filter any short candidate brand that is a prefix/suffix fragment of a longer observed word
+        all_alpha_words = [
+            w.strip("-'")
+            for item in all_ocr_items
+            for w in re.findall(r"[A-Za-z]{3,}", item.raw_text)
+        ]
+        per_obs_brands = [
+            b for b in per_obs_brands if _is_plausible_brand_token(b[0], all_alpha_words)
+        ]
 
         deduped_ocr = self.deduplicate_ocr_items(all_ocr_items)
         mean_ocr_conf = (
@@ -717,20 +815,29 @@ class ProductUnderstandingEngine:
         if per_obs_brands:
             best_brand = max(per_obs_brands, key=lambda x: x[1])
             distinct_brands = sorted({b[0].lower() for b in per_obs_brands})
-            # Check if multiple observations produced genuinely different brand strings
+            # Check all distinct brand pairs across observations for conflicting candidates
             brand_conflict = False
             if len(distinct_brands) > 1:
-                sim_01 = SequenceMatcher(None, distinct_brands[0], distinct_brands[1]).ratio()
-                if sim_01 < 0.75:
+                min_pair_sim = min(
+                    SequenceMatcher(None, brand_a, brand_b).ratio()
+                    for idx_a, brand_a in enumerate(distinct_brands)
+                    for brand_b in distinct_brands[idx_a + 1 :]
+                )
+                if min_pair_sim < 0.75:
                     brand_conflict = True
                     conflict_reasons.append(
                         f"Conflicting OCR brand candidates across observations: {distinct_brands}"
                     )
+            is_verified_brand = bool(
+                not brand_conflict
+                and best_brand[1] >= 0.70
+                and _is_plausible_brand_token(best_brand[0], all_alpha_words)
+            )
             attributes["brand_candidate"] = GroundedAttribute(
                 attribute_name="brand_candidate",
                 attribute_value=best_brand[0],
                 is_known=True,
-                is_verified_identity=not brand_conflict and best_brand[1] >= 0.70,
+                is_verified_identity=is_verified_brand,
                 confidence_score=round(best_brand[1], 4),
                 extraction_method="easyocr",
                 source_observation_id=best_brand[2],

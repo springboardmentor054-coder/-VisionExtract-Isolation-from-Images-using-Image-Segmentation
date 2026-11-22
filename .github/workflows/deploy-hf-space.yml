@@ -1,0 +1,68 @@
+name: Deploy VisionExtract V3 to Hugging Face Space
+
+on:
+  push:
+    branches:
+      - main
+      - feat/production-catalog-platform
+  workflow_dispatch:
+
+jobs:
+  sync-to-huggingface-space:
+    runs-on: ubuntu-latest
+    if: ${{ vars.HF_SPACE_REPO != '' }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Prepare Hugging Face Space bundle
+        run: |
+          rm -rf /tmp/hf_space
+          mkdir -p /tmp/hf_space
+          rsync -av \
+            --exclude='.git' \
+            --exclude='.github' \
+            --exclude='data' \
+            --exclude='checkpoints' \
+            --exclude='storage' \
+            --exclude='outputs' \
+            --exclude='runs' \
+            --exclude='.cache' \
+            --exclude='venv' \
+            --exclude='frontend/node_modules' \
+            --exclude='frontend/dist' \
+            --exclude='*.db' \
+            ./ /tmp/hf_space/
+
+          cp Dockerfile.hf /tmp/hf_space/Dockerfile
+
+          printf '%s\n' \
+            '---' \
+            'title: VisionExtract V3' \
+            'emoji: 📦' \
+            'colorFrom: indigo' \
+            'colorTo: blue' \
+            'sdk: docker' \
+            'app_port: 7860' \
+            'pinned: false' \
+            '---' > /tmp/hf_space/README.md
+          cat README.md >> /tmp/hf_space/README.md
+
+      - name: Push bundle to Hugging Face Space
+        env:
+          HF_TOKEN: ${{ secrets.HF_TOKEN }}
+          HF_SPACE_REPO: ${{ vars.HF_SPACE_REPO }}
+        run: |
+          if [ -z "$HF_TOKEN" ]; then
+            echo "ERROR: HF_TOKEN repository secret is not configured." >&2
+            exit 1
+          fi
+          cd /tmp/hf_space
+          git init -b main
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+          git add .
+          git commit -m "Deploy VisionExtract V3 (${{ github.sha }})"
+          git push --force "https://user:${HF_TOKEN}@huggingface.co/spaces/${HF_SPACE_REPO}" main

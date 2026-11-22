@@ -16,6 +16,7 @@ storage/
 .env
 .env.*
 !.env.example
+!.env.hf.example
 *.pem
 *.key
 secrets/
@@ -41,3 +42,4 @@ coverage/
 *.db-shm
 *.db-wal
 *.log
+VisionExtract_V3_Source.zip

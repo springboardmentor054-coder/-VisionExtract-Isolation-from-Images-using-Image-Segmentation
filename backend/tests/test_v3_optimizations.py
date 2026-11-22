@@ -216,3 +216,154 @@ def test_v3_temporal_decay_and_brand_safeguard():
     ev = engine.evaluate_pair(d_a, d_b, frame_diag_px=1000.0)
     assert ev.decision == "DISTINCT_SEPARATED"
     assert any("Conflicting OCR brand candidates" in r for r in ev.veto_reasons)
+
+
+def test_v3_hf_space_csrf_forwarded_and_space_host(monkeypatch):
+    from fastapi import HTTPException
+    from starlette.requests import Request
+    from backend.app.api.security import _validate_cookie_csrf_and_origin
+
+    monkeypatch.setenv("SPACE_HOST", "demo-user-visionextract.hf.space")
+    scope = {
+        "type": "http",
+        "method": "POST",
+        "path": "/api/v1/videos/upload",
+        "scheme": "http",
+        "server": ("127.0.0.1", 8000),
+        "headers": [
+            (b"origin", b"https://demo-user-visionextract.hf.space"),
+            (b"x-forwarded-proto", b"https"),
+            (b"x-forwarded-host", b"demo-user-visionextract.hf.space"),
+        ],
+    }
+    _validate_cookie_csrf_and_origin(Request(scope))
+
+    bad_scope = {
+        "type": "http",
+        "method": "POST",
+        "path": "/api/v1/videos/upload",
+        "scheme": "http",
+        "server": ("127.0.0.1", 8000),
+        "headers": [(b"origin", b"https://evil.example.com")],
+    }
+    try:
+        _validate_cookie_csrf_and_origin(Request(bad_scope))
+        assert False, "Expected HTTPException 403 for untrusted origin"
+    except HTTPException as exc:
+        assert exc.status_code == 403
+
+
+def test_v3_public_demo_resource_caps(monkeypatch, tmp_path):
+    from fastapi.testclient import TestClient
+    from backend.app.main import app
+
+    monkeypatch.setattr(settings, "max_allowed_sampled_frames", 24)
+    monkeypatch.setattr(settings, "api_auth_token", None)
+    monkeypatch.setattr(settings, "review_api_token", None)
+    monkeypatch.setattr(settings, "public_deployment_mode", False)
+
+    client = TestClient(app)
+    res = client.post(
+        "/api/v1/videos/upload",
+        files={"file": ("clip.mp4", b"\x00\x00\x00\x18ftypmp42\x00\x00\x00\x00", "video/mp4")},
+        data={"max_sampled_frames": "120"},
+    )
+    assert res.status_code == 400
+    assert "exceeds configured cap" in res.json()["detail"]
+
+
+def test_v4_phase1a_ocr_incomplete_fragments_never_verify_brand():
+    """
+    Phase 1A regression test:
+    1) Incomplete/lowercase OCR fragments and generic descriptors from 'Everyday Value Sparkling Spring Water'
+       ('ling' @ 0.92, 'buuds' @ 0.72, 'spring waler' @ 0.66, 'Yalue' @ 0.55, 'sparkl' @ 0.50, 'TaeM' @ 0.45)
+       must remain preserved in `packaging_text` / `ocr_detections`, but must NEVER produce `brand_candidate='ling'`
+       or `is_verified_identity=True`.
+    2) Case-jittered OCR corruptions ('GiRINDA' @ 0.57, 'GiRINda' @ 0.38) must not be accepted as a verified brand.
+    3) Multi-candidate conflicts across >=3 distinct brands must check all pairs, not just the first two sorted strings.
+    """
+    from backend.app.services.understanding_engine import OCRDetectionItem
+
+    engine = ProductUnderstandingEngine()
+    crop = np.full((120, 120, 3), 180, dtype=np.uint8)
+    mask = np.full((120, 120), 255, dtype=np.uint8)
+    poly = [[10.0, 10.0], [80.0, 10.0], [80.0, 30.0], [10.0, 30.0]]
+
+    bottle2_fragments = [
+        OCRDetectionItem("Yalue", "yalue", 0.55, poly, source_observation_id=180, source_timestamp_sec=1.5),
+        OCRDetectionItem("ling", "ling", 0.92, poly, source_observation_id=180, source_timestamp_sec=1.5),
+        OCRDetectionItem("spring waler", "spring waler", 0.66, poly, source_observation_id=180, source_timestamp_sec=1.5),
+        OCRDetectionItem("Everyday", "everyday", 0.47, poly, source_observation_id=180, source_timestamp_sec=1.5),
+        OCRDetectionItem("sparkl", "sparkl", 0.50, poly, source_observation_id=180, source_timestamp_sec=1.5),
+        OCRDetectionItem("buuds", "buuds", 0.72, poly, source_observation_id=180, source_timestamp_sec=1.5),
+        OCRDetectionItem("aniea", "aniea", 0.47, poly, source_observation_id=180, source_timestamp_sec=1.5),
+        OCRDetectionItem("TaeM", "taem", 0.45, poly, source_observation_id=180, source_timestamp_sec=1.5),
+    ]
+    res_fragments = engine.extract_product_understanding(
+        detected_category="bottle",
+        observation_inputs=[
+            {
+                "observation_id": 180,
+                "timestamp_sec": 1.5,
+                "crop_image": crop,
+                "mask_image": mask,
+                "detection_confidence": 0.82,
+                "precomputed_ocr": bottle2_fragments,
+            }
+        ],
+    )
+    assert res_fragments.brand_candidate == "unknown"
+    assert res_fragments.is_verified_identity is False
+    assert res_fragments.attributes["brand_candidate"].is_verified_identity is False
+    assert "ling Bottle" not in res_fragments.product_name_candidate
+    assert "(Unverified Identity)" in res_fragments.product_name_candidate
+    # Raw OCR evidence must remain intact in packaging_text for human reviewers
+    assert "ling" in res_fragments.packaging_text
+    assert "spring waler" in res_fragments.packaging_text
+
+    # Case-jittered OCR corruption ('GiRINDA' / 'GiRINda')
+    jitter_items = [
+        OCRDetectionItem("GiRINda", "girinda", 0.38, poly, source_observation_id=31, source_timestamp_sec=2.0),
+        OCRDetectionItem("GiRINDA", "girinda", 0.57, poly, source_observation_id=31, source_timestamp_sec=2.0),
+    ]
+    res_jitter = engine.extract_product_understanding(
+        detected_category="bottle",
+        observation_inputs=[
+            {
+                "observation_id": 31,
+                "timestamp_sec": 2.0,
+                "crop_image": crop,
+                "mask_image": mask,
+                "detection_confidence": 0.90,
+                "precomputed_ocr": jitter_items,
+            }
+        ],
+    )
+    assert res_jitter.brand_candidate == "unknown"
+    assert res_jitter.is_verified_identity is False
+    assert "GiRINDA" in res_jitter.packaging_text
+
+    # All-pairs conflict detection when first two sorted brands are similar ('APEX', 'APEXS') but third differs ('LUNAR')
+    three_brand_items = [
+        OCRDetectionItem("APEX", "apex", 0.91, poly, source_observation_id=1, source_timestamp_sec=0.5),
+        OCRDetectionItem("APEXS", "apexs", 0.89, poly, source_observation_id=2, source_timestamp_sec=1.0),
+        OCRDetectionItem("LUNAR", "lunar", 0.93, poly, source_observation_id=3, source_timestamp_sec=1.5),
+    ]
+    res_conflict = engine.extract_product_understanding(
+        detected_category="bottle",
+        observation_inputs=[
+            {
+                "observation_id": 1,
+                "timestamp_sec": 0.5,
+                "crop_image": crop,
+                "mask_image": mask,
+                "detection_confidence": 0.90,
+                "precomputed_ocr": three_brand_items,
+            }
+        ],
+    )
+    assert res_conflict.has_attribute_conflicts is True
+    assert res_conflict.attributes["brand_candidate"].has_conflict is True
+    assert res_conflict.is_verified_identity is False
+
+

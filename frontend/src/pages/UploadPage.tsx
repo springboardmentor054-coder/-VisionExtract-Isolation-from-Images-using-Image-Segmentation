@@ -47,9 +47,9 @@ export const UploadPage: React.FC = () => {
   const [activeJobId, setActiveJobId] = useState<number | null>(null);
   const [cancelDialogOpen, setCancelDialogOpen] = useState(false);
 
-  const [targetFps, setTargetFps] = useState<number>(2.0);
-  const [maxSampledFrames, setMaxSampledFrames] = useState<number>(12);
-  const [confThreshold, setConfThreshold] = useState<number>(0.25);
+  const [targetFps, setTargetFps] = useState<number>(4.0);
+  const [maxSampledFrames, setMaxSampledFrames] = useState<number>(24);
+  const [confThreshold, setConfThreshold] = useState<number>(0.20);
   const [catalogMode, setCatalogMode] = useState<CatalogMode>('packaged_products');
   const [detectorMode, setDetectorMode] = useState<DetectorMode>('coco_seg');
   const [onlyProductCandidates, setOnlyProductCandidates] = useState<boolean>(true);

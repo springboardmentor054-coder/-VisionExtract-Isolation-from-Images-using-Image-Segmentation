@@ -1,0 +1,346 @@
+\documentclass[conference,a4paper]{IEEEtran}
+
+\usepackage{cite}
+\usepackage{amsmath,amssymb,amsfonts}
+\usepackage{graphicx}
+\usepackage{booktabs}
+\usepackage{array}
+\usepackage{tabularx}
+\usepackage{tikz}
+\usetikzlibrary{arrows.meta,positioning,shapes.geometric}
+\usepackage{xcolor}
+\usepackage[hidelinks,breaklinks=true]{hyperref}
+\usepackage{xurl}
+\usepackage{microtype}
+
+\newcolumntype{L}[1]{>{\raggedright\arraybackslash}p{#1}}
+
+\begin{document}
+
+\title{%
+  \vspace{-0.45cm}%
+  \includegraphics[height=1.35cm]{lpu_logo.png}\\[0.22cm]%
+  VisionExtract V3: Evidence-Grounded Product Catalog Generation from Real Videos Using Selective Open-Vocabulary Detection and Agent-Assisted Review%
+}
+
+\author{%
+  \IEEEauthorblockN{Biswajeet Kumar}
+  \IEEEauthorblockA{%
+    Department of Computer Science and Engineering\\
+    Lovely Professional University, Punjab, India\\
+    Registration No.: 12526419; Roll No.: 67; Section: K2P24KB%
+  }
+}
+
+\maketitle
+
+\begin{abstract}
+Turning a handheld product video into a useful catalog is not simply a segmentation task. The system must find merchandise among background objects, follow items across frames, isolate clean visual assets, read imperfect packaging text, and avoid inventing identities when evidence is weak. This paper presents VisionExtract V3, an implemented video-to-catalog workflow built around YOLO11s-seg, BoT-SORT tracking, a selective offline YOLOE-11s-seg fallback, quality arbitration between SAM 2.1-b and detector masks, multi-frame EasyOCR, and a bounded, auditable decision agent. A FastAPI worker, SQLite evidence store, and React review interface support correction and export. Across five selected evaluation videos, V3 generated 25 candidate records with 25 visually usable cutouts; the earlier V2 run generated 24 records. A previously missed electric kettle was recovered, while several uncertain proxy labels were changed to explicit review-required identities. The total GPU processing time increased from 33.95 to 46.70 seconds on these clips. A separate CPU-only run completed video upload through export in 41.318 seconds on a 16-thread development machine. These are small-scale engineering results, not a ground-truth measure of retail accuracy or proof of superiority over SAM 2. The contribution is a traceable, failure-aware application pipeline that exposes uncertainty rather than hiding it.
+\end{abstract}
+
+\begin{IEEEkeywords}
+video-to-catalog, object tracking, YOLO11, YOLOE, SAM 2, OCR, agentic workflow, human review
+\end{IEEEkeywords}
+
+\section{Introduction}
+Small sellers, catalog teams, and marketplace operators often receive informal videos rather than clean product photographs. A camera pans across objects; the same bottle appears repeatedly, a charger disappears behind packaging, and glare obscures brand text. Producing a catalog from that footage requires several decisions that an isolated object detector cannot make. A class label such as ``bottle'' is not a verified stock-keeping unit (SKU), and a convincing cutout does not guarantee that two observations describe the same physical item.
+
+VisionExtract began as a ResNet34--U-Net segmentation project and evolved into an end-to-end catalog prototype. Early real-video trials revealed furniture false positives, duplicated objects, incomplete masks, and unreliable text. Rather than claiming that a single larger model solves these issues, V3 combines targeted perception improvements with explicit uncertainty and review. Its goal is to generate inspectable catalog candidates, not to claim fully autonomous retail listing quality.
+
+\textit{Research questions.} RQ1 asks whether selected real-video frames can produce persistent, reviewable product records. RQ2 asks whether a targeted open-vocabulary fallback recovers objects absent from a fixed detector taxonomy without broadly destabilizing predictions. RQ3 asks whether mask arbitration, multi-frame OCR, and conservative identity reconciliation improve the quality of evidence presented to reviewers. RQ4 asks whether the resulting system remains executable without a GPU.
+
+\textit{Contributions.} We document (i) a working, evidence-preserving video-to-catalog architecture; (ii) a narrow, offline open-vocabulary recovery mechanism; (iii) mask-selection and retry safeguards; (iv) uncertainty-aware category decisions; and (v) paired V2/V3 case studies plus a CPU-only deployment benchmark. We do not propose a new detector, segmentation foundation model, or learned autonomous reasoning algorithm.
+
+\section{Related Work and Research Gap}
+SAM 2 provides promptable segmentation in images and videos with memory-based video processing \cite{ravi2025sam2}. Its published research task is segmentation, not catalog identity, approval, or export. VisionExtract uses a SAM 2.1-b checkpoint as an image-mask refinement component, but does not reproduce SAM 2's video benchmarks or establish any improvement over the foundation model. U-Net \cite{ronneberger2015unet} motivates the original encoder--decoder baseline; the preserved ResNet34--U-Net checkpoint previously reported validation IoU 0.6299 on its own training task, a number that must not be compared directly with the present visual audit.
+
+ByteTrack \cite{zhang2022bytetrack} and BoT-SORT \cite{aharon2022botsort} illustrate multi-object association, while YOLO-family detectors \cite{ultralytics2024yolo11} provide instance proposals. The system uses BoT-SORT with sparse-frame adaptations; a track ID remains a hypothesis about continuity, not a guaranteed SKU identity. SKU-110K \cite{goldman2019sku110k}, RPC \cite{wei2019rpc}, COCO \cite{lin2014coco}, and LaSOT \cite{fan2019lasot} informed earlier component studies, but their label spaces and camera conditions differ from the five-video V3 audit. The application-level gap addressed here is the missing bridge between visual predictions and evidence-backed, correctable catalog records.
+
+\section{Implemented System Architecture}
+\subsection{Ingestion, Sampling, and Jobs}
+The React interface uploads video to a FastAPI endpoint, which validates the input and creates a persistent job. A background worker processes the video asynchronously and records progress, observations, candidate products, decisions, and export artifacts in SQLite and local asset storage. The evaluated configuration uses confidence threshold 0.20, detector IoU threshold 0.55, up to 24 sampled frames, and a target sampling rate of 4 frames per second. Sparse sampling makes processing practical but can miss brief appearances and can fragment tracks after occlusion.
+
+\subsection{Primary and Targeted Detection}
+YOLO11s-seg is the default COCO-category detector. When fixed classes fail to describe an object, the system selectively probes with YOLOE-11s-seg using offline cached prompt embeddings for \texttt{electric kettle}, \texttt{power adapter}, \texttt{phone charger}, and \texttt{eyewear case}. The fallback probes every second sampled frame; spatial overlap checks reject likely background-context collisions, and candidates need at least two consistent probe hits before inclusion. This is intentionally narrower than applying open-vocabulary predictions to every object in every frame.
+
+\subsection{Tracking and Product Identity}
+BoT-SORT associates detector observations within a video. The catalog identity layer separately considers appearance, category evidence, OCR, and temporal coexistence. These signals are imperfect: identical-looking objects can coexist, and a single item can reappear after a long interruption. The system therefore stores ambiguous relationships for review rather than always forcing a merge. In V3, temporal affinity decays as $\exp(-t/10)$ rather than the earlier $\exp(-t/5)$, reducing premature loss of long-gap association evidence without guaranteeing correct re-identification.
+
+\subsection{Segmentation and Asset Construction}
+For each candidate, the system selects a useful frame, refines a mask, and creates a transparent RGBA cutout. SAM 2.1-b and YOLO11 segmentation masks are scored for boundary alignment, contour solidity, and border leakage. A better detector-guided mask can be retained when SAM refinement leaks onto a table or loses a truncated edge. The preserved ResNet34--U-Net is an experimental fallback, but its retry path is prevented from overwriting an already-valid higher-quality mask. All masks must be aligned with the original crop geometry before alpha compositing.
+
+\begin{table}[t]
+\centering
+\caption{Open-Vocabulary Feasibility Probes on Eight Selected Keyframes (Local GPU; Different Model Workloads).}
+\label{tab:openvocab}
+\scriptsize
+\begin{tabularx}{\columnwidth}{@{}lrrX@{}}
+\toprule
+Model & Avg ms/frame & Peak VRAM & Finding \\
+\midrule
+YOLO11s-seg & 98.6 & 115.3 MB & Primary; missed kettle \\
+YOLOE-11s-seg & 37.7 & 125.5 MB & Targeted kettle recovery \\
+Grounding DINO Tiny & 552.5 & 2078.5 MB & More costly; false hits \\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+\subsection{OCR, Agent, and Review}
+EasyOCR \cite{jaidedai2024easyocr} runs raw and contrast-enhanced (CLAHE) zero-degree passes, upscales small crops, and conditionally tries rotated text only if normal orientation yields no usable text. Up to three sharp track frames can be checked when the representative crop fails. The decision agent is a bounded, policy-driven controller: it evaluates evidence, chooses a retry or alternate frame, checks identity conflicts, and escalates uncertain candidates. Its actions are logged. It is \textit{not} a free-form large language model and a successful retry log is not itself proof of improved accuracy.
+
+\section{V3 Optimization Design}
+\subsection{Why an Open-Vocabulary Fallback Was Needed}
+The original 80-category detector could not name an electric kettle as such. Diagnostic low-threshold detections on the genuine video produced only weak nearby classes such as cup or vase, below the normal acceptance threshold. An indiscriminate open-vocabulary replacement also proved risky: standalone prompts could label mugs as thermos flasks. The adopted design retains YOLO11s-seg as the stable primary model and calls YOLOE only for four targeted categories with confirmation across frames.
+
+These measurements reflect a limited probe, not a controlled model-wide speed ranking. YOLOE's text encoding took 1107.3 ms once in the evaluation, but the deployed prompt-embedding cache removes that runtime step. The Grounding DINO comparison showed both higher resource demand and false matches in selected frames; it was not adopted.
+
+\subsection{Quality-Aware Mask Arbitration}
+A single mask score cannot reliably express product cutout quality. The system instead combines visible edge alignment, region solidity, and leakage near image borders. A notable failure in V2 involved a keyboard at the edge of the WhatsApp video: a SAM result leaked toward the background and a later U-Net retry overwrote a useful mask with a table-like smudge. V3 selects the detector-guided keyboard mask and protects it from the legacy retry. A border-truncated wine glass in \texttt{cup-2} similarly benefits from detector-mask arbitration. These are visual case-study outcomes, not ground-truth mask IoU improvements.
+
+\begin{figure*}[t]
+\centering
+\begin{tikzpicture}[
+  node distance=0.28cm and 0.25cm,
+  box/.style={draw, rounded corners=2pt, align=center, font=\scriptsize, minimum height=0.88cm, inner sep=3.5pt, fill=white},
+  arr/.style={-{Latex[length=1.6mm]}, semithick}
+]
+\node[box] (up) {Video upload\\validation + hash};
+\node[box, right=of up] (samp) {Frame sampling\\quality selection};
+\node[box, right=of samp] (det) {YOLO11\\+ YOLOE\\BoT-SORT tracks};
+\node[box, right=of det] (seg) {SAM 2 / YOLO\\mask arbitration};
+\node[box, right=of seg] (ocr) {OCR + identity\\evidence fusion};
+\node[box, right=of ocr] (ag) {Bounded agent\\review decisions};
+\node[box, right=of ag] (exp) {React catalog\\JSON /\\CSV / ZIP};
+
+\draw[arr] (up) -- (samp);
+\draw[arr] (samp) -- (det);
+\draw[arr] (det) -- (seg);
+\draw[arr] (seg) -- (ocr);
+\draw[arr] (ocr) -- (ag);
+\draw[arr] (ag) -- (exp);
+
+\node[box, below=0.62cm of seg, minimum width=2.15cm] (db) {FastAPI worker\\SQLite +\\audit log};
+\draw[arr] (up.south) |- (db.west);
+\draw[arr] (db.east) -| (exp.south);
+\draw[arr] (det.south) -- ++(0,-0.25) -| (db.130);
+\draw[arr] (seg.south) -- (db.north);
+\draw[arr] (ag.south) -- ++(0,-0.25) -| (db.50);
+\end{tikzpicture}
+\caption{Implemented logical workflow. Video frames and observations are persisted; the arrows do not imply that every original frame receives full inference.}
+\label{fig:workflow}
+\end{figure*}
+
+\subsection{Conservative Category Reconciliation}
+Each track's category votes are weighted by detection confidence and frame quality rather than counted equally. Incompatible votes, oscillation between classes such as remote and mouse, or weak small-object proxy classes without text can trigger \texttt{unidentified\_product}. This is a useful honesty mechanism: the system avoids falsely asserting a specific class. It does \textit{not} remove a physically irrelevant detection from the candidate set. For example, a coaster formerly called a cell phone remains a proposed object, now labeled as unidentified for human review.
+
+\subsection{Multi-frame OCR Without Unsupported Claims}
+Small, reflective, curved labels often defeat one-pass OCR. V3 uses CLAHE, conditional twofold upscaling, selective rotations, and alternate track frames. On the orange soft-drink bottle, OCR recovered strings ``GiRINDA'' and ``GiRINda''; these resemble the visible branding but are \textit{not exact recognition of ``Mirinda''}. In \texttt{bottle-2}, eight text tokens were extracted, including noisy ``spring waler''. Conditional rotation also avoided a previously observed spurious ``8'' on a mug labeled ``OFF''. The system retains source evidence and unknown fields rather than silently normalizing questionable text into a verified brand.
+
+\subsection{Reproducibility Controls}
+Feature flags enable selective fallback and V3 reconciliation to be disabled independently. The original checkpoint, V2 detector and segmenter experiments, previous jobs, and reports are retained. The model weights are not embedded in the Git repository; a fresh environment must obtain and verify them separately. The system's quality and confidence values are operational heuristics, not calibrated probabilities of catalog correctness.
+
+\section{Evaluation Protocol and Results}
+\subsection{What Was Evaluated}
+The V3 audit covers five selected videos: one genuine handheld WhatsApp product clip and four LaSOT sequences (two bottles and two cup/glass sequences). The same evaluation harness was run on V2 and V3, recording proposed catalog records, usable cutouts, OCR-bearing records, ambiguity counts, and GPU processing time. Visual audits compare source frames with generated cutouts. This is a small, development-time case study; it lacks a held-out, independently annotated SKU-level ground truth and does not establish precision, recall, or duplicate-merge accuracy.
+
+\subsection{Genuine Handheld Video}
+The earlier diagnostic run on the original video yielded nine noisy candidates, including contextual furniture proposals and duplicate-looking records. After the V2 refinements, six candidates remained. V3 produced seven: two bottles, one backpack, one remote-labeled case, one unidentified case, one keyboard, and one electric kettle. The kettle was newly recovered by targeted YOLOE probing and isolated with a SAM-refined mask. The keyboard cutout improved through YOLO mask selection. An eyewear case still appears as potentially duplicate or uncertain records, so the result should not be presented as seven independently verified SKUs.
+
+\subsection{LaSOT Bottle and Cup Videos}
+\texttt{bottle-1} remained a single clean bottle. \texttt{bottle-2} produced one bottle and one unidentified coaster; the second record is not necessarily merchandise. \texttt{cup-1} produced seven visible mugs and two hanging retail packs labeled unidentified rather than cell phones. \texttt{cup-2} produced six wine-glass records, including a corrected edge-truncated mask. In the latter two videos, ambiguity counts remained 16 and 15, respectively, because visually similar objects cannot always be safely reconciled without a human. Relabeling uncertainty is preferable to confident error, but does not solve object selection or identity at scale.
+
+\subsection{Resource and Runtime Trade-off}
+The V3 audit reported peak CUDA VRAM of 1093.9 MB, compared with 1226.7 MB in V2, a decrease of 132.8 MB under the recorded procedure. Processing time increased by 12.75 seconds in aggregate (approximately 37.6\%) as additional checks were introduced. A usable cutout rate of 25/25 describes only the selected candidates; it says nothing about missed products, erroneous candidates, brand accuracy, or performance on new videos. These distinctions are essential when interpreting the improvement.
+
+\section{CPU Execution}
+\subsection{CPU Feasibility}
+A CPU-only end-to-end run on \texttt{bottle-2.mp4} completed upload, processing, catalog creation, and export in 41.318 s on a 16-thread development machine, with peak process memory of 2114.6 MB. The GPU worker processed the same clip in 4.52 s, versus 39.849 s for the CPU worker. This establishes local CPU compatibility, not a measured cloud-hosting latency.
+
+\begin{table*}[t]
+\centering
+\caption{V2 Versus V3 End-to-End Outcomes on the Five Selected Videos (RTX 4050 GPU). Usable Denotes a Manual Visual Cutout Audit, Not Mask IoU.}
+\label{tab:v2v3}
+\scriptsize
+\begin{tabularx}{\textwidth}{@{}lrrrrrrX@{}}
+\toprule
+Video & V2 records & V3 records & V3 usable & V2 time (s) & V3 time (s) & V3 OCR records & Main observation \\
+\midrule
+WhatsApp product video & 6 & 7 & 7/7 & 10.61 & 14.69 & 1 & Kettle recovered; keyboard mask corrected \\
+\texttt{bottle-1} & 1 & 1 & 1/1 & 2.84 & 3.76 & 0 & Bottle retained \\
+\texttt{bottle-2} & 2 & 2 & 2/2 & 4.01 & 4.52 & 1 & Coaster no longer mislabeled phone \\
+\texttt{cup-1} & 9 & 9 & 9/9 & 8.58 & 11.07 & 1 & Seven mugs; two uncertain retail packs \\
+\texttt{cup-2} & 6 & 6 & 6/6 & 7.91 & 12.66 & 0 & Edge glass mask improved \\
+\midrule
+Total & 24 & 25 & 25/25 & 33.95 & 46.70 & 3 & More evidence, increased runtime \\
+\bottomrule
+\end{tabularx}
+\end{table*}
+
+\begin{table}[t]
+\centering
+\caption{Reported V3 Verification Summary.}
+\label{tab:verif}
+\scriptsize
+\begin{tabularx}{\columnwidth}{@{}lX@{}}
+\toprule
+Check & Result \\
+\midrule
+Backend pytest & 60 passed; 0 failed (119.06 s) \\
+Frontend typecheck/build & Passed (\texttt{tsc} clean; \texttt{vite build} 7.57 s) \\
+Vitest components & 12 passed (8.44 s) \\
+Playwright workflow & 12 steps passed \\
+CPU-only upload/export & Completed with real inference (41.318 s) \\
+Release smoke test & Passed (\texttt{v3\_release\_smoke\_test.py}; 13.29 s) \\
+Checkpoints SHA-256 & 7/7 model and OCR weights verified \\
+Public cloud smoke test & Not yet live-verified (HF Docker config prepared) \\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+\section{Verification and Review}
+\subsection{Software Verification}
+After the V3 changes and deployment hardening updates, the recorded backend suite passed 60 of 60 tests in 119.06 seconds (0 failed, 0 skipped), adding Hugging Face Spaces origin/CSRF validation and public-demo resource cap checks. An isolated clean-environment release smoke test (\texttt{v3\_release\_smoke\_test.py}) passed all five stages including \texttt{bottle-2.mp4} processing in 13.29 seconds and JSON/CSV/ZIP export, while all seven model and EasyOCR weights passed SHA-256 verification. Frontend TypeScript checks and a Vite production build completed (7.57 seconds), with 12 of 12 Vitest component tests passing (8.44 seconds). A live browser workflow passed 12 of 12 Playwright steps with no reported console or page errors. The browser test covered upload, job progress, catalog browsing, product details, review edits and merges, agent history, and JSON/CSV/ZIP export. These are meaningful regression checks, but do not substitute for labeled perception benchmarks or security penetration testing.
+
+\subsection{Evidence Model}
+A video job stores upload identity, processing status, and metadata. Frame observations record timestamps, detector boxes, categories, scores, and optional mask or OCR evidence. Tracks group repeated observations, while catalog candidates connect observations to selected images, tentative attributes, and review status. Agent actions store the reason for a retry or escalation. Reviewer edits are separate from original predictions. This structure makes it possible to trace an incorrect label back to a frame and to distinguish a model hypothesis from an approved catalog entry.
+
+\subsection{Review and Correction Workflow}
+A reviewer can inspect the original source, compare candidate cutouts, correct attributes, reject an irrelevant item, or resolve possible duplicates. Unknown brand and identity fields are preferable to unsupported automatic completion. Version-aware edits and audit logs reduce the risk of silent overwrites. The workflow is designed to assist catalog preparation, but the study did not time human correction work. Accordingly, the paper does not claim a measured reduction in cataloging labor.
+
+\subsection{Data and Evaluation Boundaries}
+Earlier training experiments used limited public-data subsets: SKU-110K for dense shelves, COCO-derived retail classes for segmentation, RPC for checkout transfer, and LaSOT for tracking diagnostics. Their reported scores are tied to distinct protocols. For example, an earlier shelf-tuned detector reached class-agnostic $\mathrm{AP}_{50}$ 0.7163 against 0.0082 baseline on a tiny selected shelf test, while transfer to RPC remained weak. A separate COCO-retail matched-mask IoU increase from 0.6410 to 0.7499 coincided with reduced matched-mask recall (0.5789 to 0.3158). These historical component numbers are not V3 catalog accuracy. The five-video V3 comparison is a selected qualitative/functional evaluation without exhaustive ground-truth labeling.
+
+\section{Engineering Methodology and Design Decisions}
+\subsection{From a Segmentation Baseline to a Catalog Workflow}
+The project evolved in stages because an isolated foreground mask did not answer the questions that arise when a seller records several products in one video. The original ResNet34--U-Net model learned a class-agnostic segmentation task and achieved a reported validation IoU of 0.6299 under that task's evaluation conditions. Its output could help remove a background, but it could not by itself establish whether a region was merchandise, whether two appearances belonged to the same physical object, or whether text belonged to the proposed item. The next engineering step was therefore not merely increasing segmentation capacity. It was introducing a persistent representation of video evidence and a reviewable catalog entity.
+
+The resulting application separates three concepts. A \textit{detection} is a spatial hypothesis on one sampled frame. A \textit{track} groups temporally associated detections and may fragment during occlusion. A \textit{catalog candidate} is a persistent record that may combine several observations and whose identity can remain uncertain. This separation prevents a high detector confidence from being interpreted as a high probability that a complete, correct retail SKU has been recognized. It also permits an operator to reject an irrelevant background object without deleting the original observation used for debugging.
+
+\subsection{Sampling and Candidate Selection}
+Let a video contain frames $V = \{I_t\}_{t=1}^T$. Instead of applying every expensive model to all $T$ frames, the worker chooses a sampled set $S \subseteq \{1, \dots, T\}$ and records source-frame indices and timestamps. Each sampled frame yields detector observations $D_t = \{(b_i, c_i, s_i)\}$, where $b_i$ is a bounding box, $c_i$ is a coarse category, and $s_i$ is detector confidence. The frame-quality stage evaluates focus, visibility, exposure, and truncation so that a sharp, sufficiently complete observation can become the representative cutout. Quality scores are selection heuristics; they have not been calibrated against human judgments of catalog usability.
+
+The configured target rate of four sampled frames per second and a sampling cap of 24 frames constrain computation. This choice also creates a known trade-off: a product briefly visible between sampled frames may never be proposed, while an object that disappears and reappears can generate separate tracks. The design addresses the latter with identity reconciliation, but it cannot recover evidence that was never observed. These limitations matter when interpreting a visually successful cutout audit: cutout usability is conditioned on the objects the detector proposed.
+
+\subsection{Mask Quality and Geometry}
+For an image crop $I$ and predicted mask $M$, the exported RGBA asset preserves foreground pixels while setting background transparency from $M$. In simplified form, $A(x,y) = I(x,y)M(x,y)$ for $M \in [0, 1]$. A plausible alpha image requires the mask and RGB crop to share the same coordinate system. Incorrectly resizing an ROI mask or forgetting crop offsets can produce a clean-looking shape that is spatially wrong. Accordingly, the pipeline keeps source geometry and performs alignment before composing the final asset.
+
+The V3 mask selector compares candidate masks rather than assuming that SAM refinement always wins. Edge-gradient agreement favors boundaries supported by the image; solidity helps detect fragmented silhouettes; and border-leakage checks penalize masks that extend into a tabletop or adjacent region. For cases of substantial SAM border leakage, the system can retain the detector-guided mask when its quality score exceeds the alternative by a configured margin. The recorded rule includes a leakage threshold of 0.22 and a quality margin of 0.08, with a larger margin alternative. These thresholds were chosen during development and are not claimed to generalize optimally to other datasets. The retry guard additionally protects an already useful mask from being replaced solely because a legacy fallback produces a numerically attractive but visually incorrect region.
+
+\subsection{Track-Level Category Evidence}
+Category reconciliation combines evidence from multiple observations instead of treating each frame as an independent final answer. In the implementation, a vote from observation $i$ is weighted approximately as
+\begin{equation}
+w_i = s_i \max(0.25, q_i), \qquad W(c) = \sum_{i : c_i = c} w_i,
+\end{equation}
+where $q_i$ is an operational frame-quality score. The category with greatest support is a candidate, not an unconditional verdict. Conflicting classes and weak proxy detections can trigger \texttt{unidentified\_product}; for example, a low-confidence \texttt{cell phone} proposal without supporting OCR is not enough to assert that a flat coaster is a phone. Incompatible votes below the configured support ratio and oscillation between \texttt{remote} and \texttt{mouse} are also treated conservatively.
+
+The approach favors transparency over forced certainty. Its cost is that the reviewer may still need to reject a proposed object that is not merchandise. In particular, changing a coaster from \texttt{cell phone} to \texttt{unidentified\_product} corrects an unsupported category claim but does not improve product-selection precision. The distinction is maintained throughout the results discussion.
+
+\section{Detailed Error Analysis of the Five Videos}
+\subsection{Handheld Product Video: Recovering a Missing Kettle}
+The genuine WhatsApp recording provides the most varied scene among the five examples. Bottles, a backpack, an eyewear case, a keyboard, and an electric kettle appear as the camera moves. In V2 the fixed COCO vocabulary produced six catalog candidates and did not recover the kettle as a product. Low-threshold diagnostics exposed weak cup/vase-like responses, illustrating that lowering confidence alone would not create a trustworthy kettle label. V3's targeted YOLOE prompt instead proposed \texttt{electric kettle} across multiple sampled frames. Requiring repeated evidence reduced the chance that a single spurious frame would create a new catalog item. The selected kettle mask was refined with SAM 2.1-b and passed the visual cutout audit.
+
+The same video reveals why a catalog needs more than an added detector. The keyboard was near a frame boundary, where a segmentation method could include surrounding surface pixels. The V3 arbitration favored a YOLO-guided cutout and prevented a later U-Net retry from replacing it with a poorer result. An eyewear case, meanwhile, received conflicting coarse labels across observations and could not be confidently reconciled across an occlusion. The system kept a review-required unidentified record rather than silently merging it or declaring a verified product identity. Consequently, the seven V3 records are best described as seven \textit{candidates}, not seven confirmed distinct SKUs.
+
+OCR on the orange drink bottle illustrates a second evidence boundary. The recovered strings \texttt{GiRINDA} and \texttt{GiRINda} are more informative than an empty text field, but they are not exact matches to the expected brand spelling. The application therefore benefits from retaining the raw recognized tokens and their source images. A reviewer can confirm or correct the field; an academic report should not present this as perfect brand recognition.
+
+\begin{table}[t]
+\centering
+\caption{Observed V3 Improvements and Unresolved Interpretation.}
+\label{tab:improvements}
+\scriptsize
+\begin{tabularx}{\columnwidth}{@{}L{1.85cm}XX@{}}
+\toprule
+Case & Supported observation & Remaining caveat \\
+\midrule
+Electric kettle & Newly proposed and isolated & No held-out kettle recall \\
+Keyboard edge & Cleaner selected mask & No annotated mask IoU \\
+Coaster & Misleading phone label removed & Still a catalog candidate \\
+Drink bottle & OCR tokens recovered & Brand spelling imperfect \\
+Similar mugs & Distinct cutouts retained & Identity ambiguity persists \\
+Transparent glasses & Edge cutout improved & Generalization untested \\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+\begin{table}[t]
+\centering
+\caption{Proposed Held-Out Measurements (Future Work, Not Reported Results).}
+\label{tab:future}
+\scriptsize
+\begin{tabularx}{\columnwidth}{@{}L{1.85cm}X@{}}
+\toprule
+Dimension & Required evidence \\
+\midrule
+Detection & Annotated intended items; precision and recall \\
+Segmentation & Ground-truth instance masks; IoU and recall \\
+Identity & Physical-item IDs; false merges and splits \\
+OCR & Verified visible text; exact/normalized matches \\
+Catalog utility & Correct records; rejection and correction time \\
+Efficiency & Per-video runtime and peak system resources \\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+\subsection{Bottle Sequences: Useful Cutouts Versus Relevant Products}
+The first bottle sequence is a relatively simple positive case. V2 and V3 each produced one bottle record, and the V3 cutout remained visually usable. This case shows that the added fallback and reconciliation mechanisms did not necessarily destabilize a straightforward existing result. It does not establish broad robustness, because a single clean object is less challenging than crowded shelving or occlusion-heavy scenes.
+
+The second bottle sequence exposes a different problem. Alongside the intended bottle, the system proposed a dark, flat coaster. V2 assigned the misleading label \texttt{cell phone}; V3 changed that label to \texttt{unidentified\_product}. The object was still exported as a candidate. Thus the evidence supports improved category honesty, not the elimination of false catalog proposals. The sequence also yielded eight OCR tokens, including imperfect text such as \texttt{spring waler}. These tokens may guide a human but cannot be equated with a validated product description.
+
+\subsection{Cup and Glass Sequences: Similarity and Occlusion}
+In \texttt{cup-1}, seven physical mugs were represented alongside two hanging retail packs. V2 had assigned the packs the proxy class \texttt{cell phone}; V3 retained them as unidentified items for review. The mug labeled \texttt{OFF} illustrates the benefit of conditional OCR rotation: the zero-degree reading was already useful, and skipping unnecessary rotated passes avoided a spurious numeral previously produced by a rotated crop. At the same time, the presence of multiple similar mugs makes automatic identity merging risky. The recorded ambiguity count remained 16.
+
+The \texttt{cup-2} sequence contains six transparent wine glasses. Transparency and narrow stems make mask quality difficult to judge, especially when one glass touches the image border. V3 selected a detector-guided mask for the leftmost truncated glass while retaining SAM-refined masks for the five interior glasses. All six candidate cutouts passed the reported visual audit, but the ambiguity count remained 15. These cases illustrate the system's deliberate separation of asset extraction from identity resolution: a clean cutout does not imply that the software can distinguish all visually similar physical instances without assistance.
+
+\section{Evaluation Interpretation and Reproducibility}
+\subsection{What the Reported Metrics Mean}
+The five-video V2/V3 comparison is a paired functional audit: both versions were exercised on the same selected clips, and the output candidates were visually inspected. It is therefore informative about observed engineering changes. It is not an unbiased estimate of performance on future retail videos. In particular, the denominator of the reported 25/25 usable cutouts is the set of \textit{generated candidates}; missed products are not counted. A system could obtain a high candidate-cutout usability fraction while failing to detect important products. Nor does manual visual usability imply an intersection-over-union score against ground-truth masks.
+
+A complete product-level evaluation would require annotating each intended physical item, whether it is visible, its frame-level region, its identity across time, and any text that can actually be read. Detection recall could then measure missed merchandise; catalog precision could measure irrelevant proposals; instance-mask IoU could assess foreground boundaries; and identity metrics could measure incorrect splits and merges. OCR should be evaluated at field level against verified text, with a separate category for unreadable labels. These outcomes should not be compressed into one unqualified ``accuracy'' percentage.
+
+\subsection{Controlled Ablation Plan}
+The V3 implementation includes several independently meaningful interventions. A fair ablation would run the same held-out videos with (A) primary YOLO11 alone, (B) YOLO11 plus selective YOLOE, (C) mask arbitration enabled or disabled, (D) single-pass versus multi-frame OCR, and (E) weighted category reconciliation enabled or disabled. Each run should preserve frame sampling, model versions, and annotation protocol. The outcome table should include correct distinct product candidates, false proposals, missed products, mask usability and IoU, field-level OCR accuracy, review counts, and runtime. The existing configuration flags support some comparisons, but the present five-video report does not claim that this full controlled study has been completed.
+
+\subsection{Practical Reproduction Boundary}
+The public Git repository contains application source, migration scripts, frontend components, tests, and deployment preparation. It does not contain the full set of large model weights or evaluation recordings. Reproduction therefore requires obtaining the original and V3 checkpoints through verified sources, installing compatible dependencies, and running the backend and frontend against a prepared local database. In the CPU-only check, CUDA was explicitly disabled and the upload-to-export workflow completed, demonstrating a software fallback path. The benchmark used a 16-thread local CPU; its elapsed time cannot be directly transferred to a two-vCPU hosting environment without measurement.
+
+A meaningful reproduction package should include the exact Git commit, model checkpoint hashes, configuration flags, sampling parameters, evaluation video identifiers, and generated JSON/CSV summaries. The repository's test suites check important application contracts, but a clean unit-test run is not a substitute for manually inspecting output assets or independently labeling a held-out video set. Public hosting is a separate operational milestone and should be marked verified only after an external upload, processing, and export test succeeds.
+
+\subsection{Threats to Validity and Responsible Use}
+The principal threat is selection bias: the five videos were used during development and error analysis. Some decisions were tuned after inspecting the same examples. This makes the observed improvements credible as case studies but limits generalization. A second threat is domain shift: LaSOT sequences are not equivalent to real retail shelves, and the genuine handheld video covers only one recording environment. A third is label ambiguity: a coaster or retail pack may be visually salient yet not be an intended catalog product. Without a written eligibility policy and independent annotation, candidate counts can be misleading.
+
+The application also handles uploaded imagery that may contain people, private surroundings, or commercially sensitive products. Session controls, authenticated mutation endpoints, and review logs are useful safeguards, but do not constitute a comprehensive security assessment. A future public service should add retention policies, access isolation, resource quotas, durable backups, and deployment-specific security testing. These requirements are discussed as operational boundaries rather than claimed completed experimental contributions.
+
+\section{Limitations and Future Evaluation}
+The five-video audit was selected during development and contains no independently annotated product-level ground truth. Consequently, 25 visually usable cutouts cannot be interpreted as 100\% detection accuracy, SKU correctness, or mask IoU. The coaster and retail packs still enter the catalog as uncertain objects, and some similar mugs and glasses remain ambiguous. Small occluded accessories, including a white charger, are missed; sharply tilted or inverted packaging text remains difficult to read. OCR variants such as ``GiRINDA'' are imperfect transcriptions, not verified brand names.
+
+A stronger study should annotate intended products, masks, physical identities, and readable labels across held-out real videos. It should measure missed-product recall, mask IoU, incorrect catalog proposals, duplicate-merge errors, and time spent on human correction. Separate ablations should disable YOLOE probing, mask arbitration, OCR fallback, and category reconciliation while keeping the evaluation inputs fixed. The current system uses a local SQLite database and worker; public deployment, concurrent upload behavior, durable storage, and internet-facing security still require verification.
+
+\section{Conclusion and Practical Contribution}
+VisionExtract V3 demonstrates that product-video cataloging benefits from combining several modest, inspectable decisions rather than trusting a single visual prediction. The selective YOLOE fallback recovered an electric kettle missed by the primary fixed-vocabulary detector; mask arbitration repaired selected boundary failures; OCR fallback recovered imperfect text; and conservative category reconciliation prevented several false confident class names. The system also preserved evidence, offered human correction, and exported structured results. In five selected videos, V3 generated 25 candidates and 25 visually usable cutouts compared with 24 candidates in V2, while taking longer to process. A separate pure CPU run completed the full upload-to-export workflow, supporting the feasibility of a future CPU-hosted demonstration.
+
+The results are intentionally bounded. Candidate counts are not verified SKU counts; relabeling a coaster does not eliminate a false proposal; visually usable masks are not a substitute for annotated IoU; and recovered text is not necessarily correct brand identification. The work extends the application workflow surrounding segmentation, not the underlying published accuracy of SAM 2. The practical next step is to deploy and test the actual worker at a stable public address, then evaluate on independent annotated retail footage and measure reviewer effort. Until that verification, the correct status is a locally tested, GitHub-published research prototype with documented strengths and remaining failures.
+
+\section*{Project Availability and Reproducibility}
+The V3 source code is published on branch \texttt{feat/production-catalog-platform} (baseline commit \texttt{46ba861}, accompanied by local release-packaging and Hugging Face Docker Spaces configuration files). Large model checkpoints, external datasets, private recordings, and local database files are excluded from Git; setup requires separately obtained verified weights (\texttt{prepare\_v3\_checkpoints.py}) and documented environment configuration. Although single-container Hugging Face Docker deployment artifacts (\texttt{Dockerfile.hf}, \texttt{nginx.hf.conf}, \texttt{requirements-cpu.txt}) are prepared, no live public cloud application URL had been end-to-end tested when this report was finalized. Canonical links are listed under Project Resources.
+
+\begin{thebibliography}{10}
+\bibitem{ravi2025sam2} N. Ravi \textit{et al.}, ``SAM 2: Segment Anything in Images and Videos,'' in \textit{ICLR}, 2025.
+\bibitem{ronneberger2015unet} O. Ronneberger, P. Fischer, and T. Brox, ``U-Net: Convolutional Networks for Biomedical Image Segmentation,'' in \textit{MICCAI}, 2015, pp. 234--241.
+\bibitem{zhang2022bytetrack} Y. Zhang \textit{et al.}, ``ByteTrack: Multi-Object Tracking by Associating Every Detection Box,'' in \textit{ECCV}, 2022.
+\bibitem{aharon2022botsort} N. Aharon, R. Orfaig, and B.-Z. Bobrovsky, ``BoT-SORT: Robust Associations Multi-Pedestrian Tracking,'' arXiv:2206.14651, 2022.
+\bibitem{ultralytics2024yolo11} Ultralytics, ``Ultralytics YOLO11,'' software documentation, 2024.
+\bibitem{goldman2019sku110k} E. Goldman \textit{et al.}, ``Precise Detection in Densely Packed Scenes,'' in \textit{CVPR}, 2019.
+\bibitem{wei2019rpc} X. Wei \textit{et al.}, ``RPC: A Large-Scale Retail Product Checkout Dataset,'' arXiv:1901.07249, 2019.
+\bibitem{lin2014coco} T.-Y. Lin \textit{et al.}, ``Microsoft COCO: Common Objects in Context,'' in \textit{ECCV}, 2014.
+\bibitem{fan2019lasot} H. Fan \textit{et al.}, ``LaSOT: A High-quality Benchmark for Large-scale Single Object Tracking,'' in \textit{CVPR}, 2019.
+\bibitem{jaidedai2024easyocr} JaidedAI, ``EasyOCR,'' open-source software repository.
+\end{thebibliography}
+
+\section*{Project Resources}
+\begin{itemize}
+  \item \textbf{GitHub Repository:} \url{https://github.com/Biswajeet111/VisionExtract}
+  \item \textbf{Branch:} \texttt{feat/production-catalog-platform}
+  \item \textbf{Google Drive (Complete Project Resources):} \url{https://drive.google.com/drive/folders/15Bbk1UVNordJfYZ5Y6R3AWdhB0PS1aea?usp=sharing}
+\end{itemize}
+
+\end{document}

@@ -163,9 +163,9 @@ export function uploadVideoCancellable(
 ): CancellableUploadHandle {
   const form = new FormData();
   form.append('file', file);
-  form.append('target_fps', String(options.target_fps ?? 2.0));
-  form.append('max_sampled_frames', String(options.max_sampled_frames ?? 20));
-  form.append('conf_threshold', String(options.conf_threshold ?? 0.25));
+  form.append('target_fps', String(options.target_fps ?? 4.0));
+  form.append('max_sampled_frames', String(options.max_sampled_frames ?? 24));
+  form.append('conf_threshold', String(options.conf_threshold ?? 0.20));
   form.append('only_product_candidates', String(options.only_product_candidates ?? true));
   if (options.catalog_mode) {
     form.append('catalog_mode', options.catalog_mode);

@@ -5,6 +5,7 @@ Security, Authentication, Upload Validation & Path Traversal Protection (`backen
 import base64
 import hashlib
 import hmac
+import os
 from pathlib import Path
 import re
 import secrets
@@ -62,8 +63,16 @@ def _validate_cookie_csrf_and_origin(request: Request) -> None:
 
     origin = request.headers.get("Origin")
     if origin:
+        fwd_proto = (request.headers.get("X-Forwarded-Proto") or request.url.scheme).split(",")[0].strip()
+        fwd_host = (request.headers.get("X-Forwarded-Host") or request.headers.get("Host") or request.url.netloc).split(",")[0].strip()
         req_origin = f"{request.url.scheme}://{request.url.netloc}"
+        fwd_origin = f"{fwd_proto}://{fwd_host}" if fwd_host else ""
         allowed = set(settings.cors_allow_origins) | {req_origin}
+        if fwd_origin:
+            allowed.add(fwd_origin)
+        space_host = os.environ.get("SPACE_HOST", "").strip()
+        if space_host:
+            allowed.add(f"https://{space_host}")
         if origin not in allowed:
             parsed = urlparse(origin)
             host_origin = f"{parsed.scheme}://{parsed.netloc}"

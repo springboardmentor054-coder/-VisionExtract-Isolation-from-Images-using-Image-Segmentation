@@ -61,13 +61,18 @@ def create_session(payload: SessionLoginRequest, response: Response) -> Dict[str
 
     signed = sign_session_cookie(payload.operator_label)
     csrf_tok = generate_csrf_token()
+    use_secure_cookie = (
+        settings.public_deployment_mode
+        if settings.cookie_secure is None
+        else bool(settings.cookie_secure)
+    )
     response.set_cookie(
         key=SESSION_COOKIE_NAME,
         value=signed,
         max_age=SESSION_TTL_SECONDS,
         httponly=True,
         samesite="lax",
-        secure=settings.public_deployment_mode,
+        secure=use_secure_cookie,
     )
     response.set_cookie(
         key=CSRF_COOKIE_NAME,
@@ -75,7 +80,7 @@ def create_session(payload: SessionLoginRequest, response: Response) -> Dict[str
         max_age=SESSION_TTL_SECONDS,
         httponly=False,
         samesite="lax",
-        secure=settings.public_deployment_mode,
+        secure=use_secure_cookie,
     )
     return {
         "authenticated": True,
