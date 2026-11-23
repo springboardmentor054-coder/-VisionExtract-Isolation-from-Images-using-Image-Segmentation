@@ -1,10 +1,13 @@
 import React, { useState } from 'react';
 import { Download, FileJson, FileSpreadsheet, FolderArchive } from 'lucide-react';
 import { downloadExportFile } from '../api/client';
+import { isDemoMode } from '../api/demoProvider';
+import { PageHeader } from '../components/DesignSystem';
 import { ErrorBanner } from '../components/ErrorBanner';
 import type { ReviewStatus } from '../types/api';
 
 export const ExportsPage: React.FC = () => {
+  const demo = isDemoMode();
   const [reviewStatus, setReviewStatus] = useState<ReviewStatus | ''>('');
   const [videoJobId, setVideoJobId] = useState('');
   const [downloadingKey, setDownloadingKey] = useState<string | null>(null);
@@ -25,7 +28,11 @@ export const ExportsPage: React.FC = () => {
     setDownloadingKey(key);
     try {
       await downloadExportFile(`${path}${buildQueryString()}`, fallbackName);
-      setSuccessMsg(`Downloaded ${fallbackName} from live catalog database.`);
+      setSuccessMsg(
+        demo
+          ? `Exported ${fallbackName} directly from your browser-local demo catalog (including any session corrections).`
+          : `Downloaded ${fallbackName} from live catalog database.`
+      );
     } catch (err) {
       setErrorMsg((err as Error).message || 'Export download failed.');
     } finally {
@@ -37,52 +44,61 @@ export const ExportsPage: React.FC = () => {
     {
       key: 'json',
       title: 'Structured Catalog (JSON)',
-      desc: 'Full product schema with AI initial baseline, human verification provenance, track IDs, and asset metadata.',
+      desc: 'Full product schema with AI initial baseline, verification provenance, track IDs, and asset metadata.',
       path: '/api/v1/exports/catalog.json',
-      filename: 'visionextract_catalog.json',
+      filename: demo ? 'visionextract_demo_catalog.json' : 'visionextract_catalog.json',
       icon: FileJson,
-      accent: 'text-blue-400',
+      accent: 'text-[#D4FF00]',
+      disabledInDemo: false,
     },
     {
       key: 'csv',
       title: 'Catalog Spreadsheet (CSV)',
       desc: 'Flat tabular catalog export compatible with ERP, PIM, Excel, and e-commerce bulk import templates.',
       path: '/api/v1/exports/catalog.csv',
-      filename: 'visionextract_catalog.csv',
+      filename: demo ? 'visionextract_demo_catalog.csv' : 'visionextract_catalog.csv',
       icon: FileSpreadsheet,
       accent: 'text-emerald-400',
+      disabledInDemo: false,
     },
     {
       key: 'zip',
       title: 'Product Visual Assets (ZIP)',
-      desc: 'Compressed archive bundling transparent RGBA PNG cutouts, original crops, and catalog_manifest.json.',
+      desc: demo
+        ? 'Server-side ZIP bundling of RGBA PNG cutouts requires the local FastAPI backend. Use JSON or CSV export in static Demo Mode.'
+        : 'Compressed archive bundling transparent RGBA PNG cutouts, original crops, and catalog_manifest.json.',
       path: '/api/v1/exports/assets.zip',
       filename: 'visionextract_assets.zip',
       icon: FolderArchive,
-      accent: 'text-violet-400',
+      accent: 'text-sky-400',
+      disabledInDemo: true,
     },
   ];
 
   return (
     <div className="space-y-6 max-w-4xl">
-      <div>
-        <h1 className="text-2xl font-bold tracking-tight text-white">Catalog Exports</h1>
-        <p className="text-sm text-slate-400 mt-0.5">
-          Download production-ready JSON, CSV, or ZIP asset packages directly from the SQLite catalog store.
-        </p>
-      </div>
+      <PageHeader
+        eyebrow="CATALOG DELIVERY"
+        title="Catalog Exports"
+        badge={demo ? 'Browser-Local JSON / CSV' : 'SQLite Store Exports'}
+        subtitle={
+          demo
+            ? 'Download structured JSON or CSV exports of the recorded five-video demo catalog, including any browser-local corrections made in this session.'
+            : 'Download production-ready JSON, CSV, or ZIP asset packages directly from the SQLite catalog store.'
+        }
+      />
 
       {/* Scope Filters */}
-      <div className="rounded-xl border border-slate-800 bg-[#0D1322] p-4 grid grid-cols-1 sm:grid-cols-2 gap-4">
+      <div className="obsidian-panel rounded-lg p-4 grid grid-cols-1 sm:grid-cols-2 gap-4">
         <div>
-          <label htmlFor="export-status" className="block text-xs font-medium text-slate-300 mb-1">
+          <label htmlFor="export-status" className="block font-mono text-[11px] uppercase tracking-wider text-[#A1A1AA] mb-1.5">
             Filter by Review Status
           </label>
           <select
             id="export-status"
             value={reviewStatus}
             onChange={(e) => setReviewStatus(e.target.value as ReviewStatus | '')}
-            className="w-full rounded-lg border border-slate-700 bg-[#070B14] px-3 py-2 text-sm text-white"
+            className="w-full rounded-sm border border-[#2A2A32] bg-[#09090B] px-3 py-2 text-sm text-white"
           >
             <option value="">All Non-Archived Products</option>
             <option value="APPROVED">Approved Only (Catalog Ready)</option>
@@ -93,7 +109,7 @@ export const ExportsPage: React.FC = () => {
         </div>
 
         <div>
-          <label htmlFor="export-job-id" className="block text-xs font-medium text-slate-300 mb-1">
+          <label htmlFor="export-job-id" className="block font-mono text-[11px] uppercase tracking-wider text-[#A1A1AA] mb-1.5">
             Optional VideoJob ID Scope
           </label>
           <input
@@ -101,8 +117,8 @@ export const ExportsPage: React.FC = () => {
             type="number"
             value={videoJobId}
             onChange={(e) => setVideoJobId(e.target.value)}
-            placeholder="Leave empty for full catalog"
-            className="w-full rounded-lg border border-slate-700 bg-[#070B14] px-3 py-2 text-sm text-white placeholder:text-slate-500"
+            placeholder="Leave empty for full catalog (e.g. 1–5)"
+            className="w-full rounded-sm border border-[#2A2A32] bg-[#09090B] px-3 py-2 text-sm text-white placeholder:text-[#52525B]"
           />
         </div>
       </div>
@@ -111,7 +127,7 @@ export const ExportsPage: React.FC = () => {
       {successMsg && (
         <div
           role="status"
-          className="rounded-xl border border-emerald-500/30 bg-emerald-500/10 px-4 py-3 text-xs text-emerald-200"
+          className="rounded-lg border border-emerald-500/35 bg-emerald-500/10 px-4 py-3 text-xs text-emerald-200"
         >
           {successMsg}
         </div>
@@ -121,26 +137,35 @@ export const ExportsPage: React.FC = () => {
         {cards.map((c) => {
           const Icon = c.icon;
           const busy = downloadingKey === c.key;
+          const isDisabled = busy || (demo && c.disabledInDemo);
           return (
             <div
               key={c.key}
-              className="rounded-xl border border-slate-800 bg-[#0D1322] p-5 flex flex-col justify-between space-y-5"
+              className="obsidian-panel rounded-lg p-5 flex flex-col justify-between space-y-5"
             >
               <div className="space-y-2.5">
-                <div className="w-10 h-10 rounded-lg bg-[#070B14] border border-slate-800 flex items-center justify-center">
+                <div className="w-10 h-10 rounded-sm bg-[#09090B] border border-[#222228] flex items-center justify-center">
                   <Icon className={`w-5 h-5 ${c.accent}`} />
                 </div>
-                <h2 className="text-base font-semibold text-white">{c.title}</h2>
-                <p className="text-xs text-slate-400 leading-relaxed">{c.desc}</p>
+                <h2 className="font-display text-base font-semibold text-white">{c.title}</h2>
+                <p className="text-xs text-[#A1A1AA] leading-relaxed">{c.desc}</p>
               </div>
               <button
                 type="button"
-                disabled={busy}
+                disabled={isDisabled}
                 onClick={() => triggerDownload(c.key, c.path, c.filename)}
-                className="w-full inline-flex items-center justify-center gap-2 px-4 py-2.5 rounded-lg bg-blue-600 hover:bg-blue-500 disabled:opacity-50 text-xs font-semibold text-white transition-colors"
+                className={`w-full inline-flex items-center justify-center gap-2 px-4 py-2.5 rounded-sm font-mono text-xs uppercase tracking-wider transition-colors ${
+                  isDisabled
+                    ? 'bg-[#18181D] border border-[#2A2A32] text-[#52525B] cursor-not-allowed'
+                    : 'signal-btn'
+                }`}
               >
                 <Download className="w-3.5 h-3.5" />
-                {busy ? 'Downloading...' : `Download ${c.key.toUpperCase()}`}
+                {busy
+                  ? 'Exporting...'
+                  : demo && c.disabledInDemo
+                  ? 'Local Backend Only'
+                  : `Download ${c.key.toUpperCase()}`}
               </button>
             </div>
           );

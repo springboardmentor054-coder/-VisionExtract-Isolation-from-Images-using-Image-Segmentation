@@ -14,7 +14,7 @@ from dataclasses import dataclass, field
 import logging
 from pathlib import Path
 import time
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, List, Optional, Tuple
 
 import cv2
 import numpy as np
@@ -31,6 +31,10 @@ from backend.app.models.entities import (
     ProductObservation,
     ReviewStatus,
     VideoJob,
+)
+from backend.app.services.catalog_eligibility import (
+    MerchandiseClassificationRole,
+    classify_merchandise_evidence,
 )
 from backend.app.services.hybrid_segmentation_service import HybridSegmentationService
 from backend.app.services.identity_engine import (
@@ -49,6 +53,12 @@ from backend.app.services.understanding_engine import (
     OCRDetectionItem,
     ProductUnderstandingEngine,
 )
+from backend.app.services.video_pipeline_service import (
+    JobCancelledError,
+    check_job_cancelled,
+    update_job_progress_monotonic,
+)
+from backend.app.services.video_service import BoundedFrameCache
 
 logger = logging.getLogger(__name__)
 
@@ -88,6 +98,8 @@ class CatalogIntelligenceService:
         self,
         db: Session,
         video_job_id: int,
+        frame_cache: Optional[BoundedFrameCache] = None,
+        cancel_check: Optional[Callable[[], bool]] = None,
     ) -> CatalogIntelligenceSummary:
         """
         Process all persisted observations for `video_job_id`, execute OCR, visual embedding
@@ -154,8 +166,13 @@ class CatalogIntelligenceService:
         obs_ocr_cache: Dict[int, List[OCRDetectionItem]] = {}
         track_descriptors: List[TrackIdentityDescriptor] = []
         total_ocr_persisted = 0
+        sorted_tracks = sorted(obs_by_track.items())
+        total_track_count = max(1, len(sorted_tracks))
 
-        for tid, track_obs_list in sorted(obs_by_track.items()):
+        for track_step, (tid, track_obs_list) in enumerate(sorted_tracks, start=1):
+            if check_job_cancelled(db, video_job_id, cancel_check):
+                db.rollback()
+                raise JobCancelledError(f"VideoJob {video_job_id} cancelled during OCR and embedding extraction.")
             # Preserve context/background observations in DB without creating catalog products
             if not any(o.is_coco_product_candidate for o in track_obs_list):
                 continue
@@ -206,7 +223,13 @@ class CatalogIntelligenceService:
                             source_timestamp_sec=rep_obs.timestamp_sec,
                         )
                         db.add(ocr_row)
+                        rep_obs.ocr_records.append(ocr_row)
                         total_ocr_persisted += 1
+                else:
+                    # Explicitly mark observation as OCR-evaluated with zero text so Stage 4 agent
+                    # does not re-run EasyOCR on the exact same crop.
+                    rep_obs.ocr_raw_text = ""
+                    rep_obs.ocr_confidence = 0.0
 
                 # Preliminary single-observation understanding for track descriptor metadata
                 prelim = self.understanding_engine.extract_product_understanding(
@@ -251,14 +274,14 @@ class CatalogIntelligenceService:
                 )
 
             # V3 Multi-Frame OCR Fallback: if representative crops yielded zero OCR tokens,
-            # probe up to 2 additional sharpest track observations directly from source video.
+            # probe up to 2 additional sharpest track observations (reusing BoundedFrameCache first,
+            # falling back to source video only on cache miss).
             if (
                 settings.enable_v3_reconciliation
                 and rep_obs_list
                 and sum(len(obs_ocr_cache.get(ro.id, [])) for ro in rep_obs_list) == 0
                 and len(track_obs_list) > len(rep_obs_list)
-                and job.file_path
-                and Path(job.file_path).exists()
+                and (frame_cache is not None or (job.file_path and Path(job.file_path).exists()))
             ):
                 rep_id_set = {ro.id for ro in rep_obs_list}
                 extra_candidates = sorted(
@@ -266,74 +289,94 @@ class CatalogIntelligenceService:
                     key=lambda o: o.quality_score,
                     reverse=True,
                 )[: max(1, 3 - len(rep_obs_list))]
-                cap = cv2.VideoCapture(str(job.file_path))
+                cap: Optional[cv2.VideoCapture] = None
                 try:
-                    if cap.isOpened():
-                        recovered_extra_ocr: List[OCRDetectionItem] = []
-                        for extra_obs in extra_candidates:
-                            cap.set(cv2.CAP_PROP_POS_FRAMES, int(extra_obs.frame_index))
-                            ok, frame_bgr = cap.read()
-                            if not ok or frame_bgr is None:
-                                continue
-                            fh, fw = frame_bgr.shape[:2]
-                            bw = max(1.0, extra_obs.bbox_x2 - extra_obs.bbox_x1)
-                            bh = max(1.0, extra_obs.bbox_y2 - extra_obs.bbox_y1)
-                            pad_x, pad_y = bw * 0.12, bh * 0.12
-                            rx1 = max(0, int(np.floor(extra_obs.bbox_x1 - pad_x)))
-                            ry1 = max(0, int(np.floor(extra_obs.bbox_y1 - pad_y)))
-                            rx2 = min(fw, max(rx1 + 1, int(np.ceil(extra_obs.bbox_x2 + pad_x))))
-                            ry2 = min(fh, max(ry1 + 1, int(np.ceil(extra_obs.bbox_y2 + pad_y))))
-                            roi_bgr = frame_bgr[ry1:ry2, rx1:rx2]
-                            if roi_bgr.size == 0:
-                                continue
-                            extra_items = self.understanding_engine.run_ocr_on_crop(
-                                roi_bgr,
-                                source_observation_id=extra_obs.id,
-                                source_timestamp_sec=extra_obs.timestamp_sec,
+                    recovered_extra_ocr: List[OCRDetectionItem] = []
+                    for extra_obs in extra_candidates:
+                        frame_bgr: Optional[np.ndarray] = (
+                            frame_cache.get(int(extra_obs.frame_index))
+                            if frame_cache is not None
+                            else None
+                        )
+                        if frame_bgr is None and job.file_path and Path(job.file_path).exists():
+                            if cap is None:
+                                cap = cv2.VideoCapture(str(job.file_path))
+                            if cap.isOpened():
+                                cap.set(cv2.CAP_PROP_POS_FRAMES, int(extra_obs.frame_index))
+                                ok, read_bgr = cap.read()
+                                if ok and read_bgr is not None:
+                                    frame_bgr = read_bgr
+                                    if frame_cache is not None:
+                                        frame_cache.put(
+                                            frame_index=int(extra_obs.frame_index),
+                                            frame_bgr=frame_bgr,
+                                            timestamp_sec=float(extra_obs.timestamp_sec or 0.0),
+                                        )
+                        if frame_bgr is None:
+                            continue
+                        fh, fw = frame_bgr.shape[:2]
+                        bw = max(1.0, extra_obs.bbox_x2 - extra_obs.bbox_x1)
+                        bh = max(1.0, extra_obs.bbox_y2 - extra_obs.bbox_y1)
+                        pad_x, pad_y = bw * 0.12, bh * 0.12
+                        rx1 = max(0, int(np.floor(extra_obs.bbox_x1 - pad_x)))
+                        ry1 = max(0, int(np.floor(extra_obs.bbox_y1 - pad_y)))
+                        rx2 = min(fw, max(rx1 + 1, int(np.ceil(extra_obs.bbox_x2 + pad_x))))
+                        ry2 = min(fh, max(ry1 + 1, int(np.ceil(extra_obs.bbox_y2 + pad_y))))
+                        roi_bgr = frame_bgr[ry1:ry2, rx1:rx2]
+                        if roi_bgr.size == 0:
+                            continue
+                        extra_items = self.understanding_engine.run_ocr_on_crop(
+                            roi_bgr,
+                            source_observation_id=extra_obs.id,
+                            source_timestamp_sec=extra_obs.timestamp_sec,
+                        )
+                        if extra_items:
+                            recovered_extra_ocr.extend(extra_items)
+                            extra_obs.ocr_raw_text = " | ".join(i.raw_text for i in extra_items)
+                            extra_obs.ocr_confidence = round(
+                                float(np.mean([i.confidence for i in extra_items])), 4
                             )
-                            if extra_items:
-                                recovered_extra_ocr.extend(extra_items)
-                                extra_obs.ocr_raw_text = " | ".join(i.raw_text for i in extra_items)
-                                extra_obs.ocr_confidence = round(
-                                    float(np.mean([i.confidence for i in extra_items])), 4
+                            for item in extra_items:
+                                ocr_row = OCRResultRecord(
+                                    observation_id=extra_obs.id,
+                                    raw_text=item.raw_text,
+                                    normalized_text=item.normalized_text,
+                                    confidence=item.confidence,
+                                    bbox_polygon_json=item.bbox_polygon,
+                                    is_barcode=item.is_barcode,
+                                    source_timestamp_sec=extra_obs.timestamp_sec,
                                 )
-                                for item in extra_items:
-                                    ocr_row = OCRResultRecord(
-                                        observation_id=extra_obs.id,
-                                        raw_text=item.raw_text,
-                                        normalized_text=item.normalized_text,
-                                        confidence=item.confidence,
-                                        bbox_polygon_json=item.bbox_polygon,
-                                        is_barcode=item.is_barcode,
-                                        source_timestamp_sec=extra_obs.timestamp_sec,
-                                    )
-                                    db.add(ocr_row)
-                                    extra_obs.ocr_records.append(ocr_row)
-                                    total_ocr_persisted += 1
-                                break
-                        if recovered_extra_ocr:
-                            anchor_rep = rep_obs_list[0]
-                            obs_ocr_cache[anchor_rep.id] = recovered_extra_ocr
-                            anchor_feat = obs_feat_list[0]
-                            anchor_feat.ocr_tokens = [i.normalized_text for i in recovered_extra_ocr]
-                            prelim_extra = self.understanding_engine.extract_product_understanding(
-                                detected_category=anchor_rep.coco_class_name,
-                                observation_inputs=[
-                                    {
-                                        "observation_id": anchor_rep.id,
-                                        "timestamp_sec": anchor_rep.timestamp_sec,
-                                        "crop_image": anchor_rep.original_crop_path or anchor_rep.rgba_asset_path,
-                                        "rgba_image": anchor_rep.rgba_asset_path or anchor_rep.original_crop_path,
-                                        "detection_confidence": anchor_rep.detection_confidence,
-                                        "precomputed_ocr": recovered_extra_ocr,
-                                    }
-                                ],
-                            )
-                            anchor_feat.brand_candidate = prelim_extra.brand_candidate
-                            anchor_feat.quantity_candidate = prelim_extra.quantity_or_weight
-                            anchor_feat.barcode_value = prelim_extra.barcode_or_qr
+                                db.add(ocr_row)
+                                extra_obs.ocr_records.append(ocr_row)
+                                total_ocr_persisted += 1
+                            break
+                        else:
+                            extra_obs.ocr_raw_text = ""
+                            extra_obs.ocr_confidence = 0.0
+                    if recovered_extra_ocr:
+                        anchor_rep = rep_obs_list[0]
+                        obs_ocr_cache[anchor_rep.id] = recovered_extra_ocr
+                        anchor_feat = obs_feat_list[0]
+                        anchor_feat.ocr_tokens = [i.normalized_text for i in recovered_extra_ocr]
+                        prelim_extra = self.understanding_engine.extract_product_understanding(
+                            detected_category=anchor_rep.coco_class_name,
+                            observation_inputs=[
+                                {
+                                    "observation_id": anchor_rep.id,
+                                    "timestamp_sec": anchor_rep.timestamp_sec,
+                                    "crop_image": anchor_rep.original_crop_path or anchor_rep.rgba_asset_path,
+                                    "rgba_image": anchor_rep.rgba_asset_path or anchor_rep.original_crop_path,
+                                    "detection_confidence": anchor_rep.detection_confidence,
+                                    "precomputed_ocr": recovered_extra_ocr,
+                                }
+                            ],
+                        )
+                        anchor_feat.brand_candidate = prelim_extra.brand_candidate
+                        anchor_feat.quantity_candidate = prelim_extra.quantity_or_weight
+                        anchor_feat.barcode_value = prelim_extra.barcode_or_qr
                 finally:
-                    cap.release()
+                    if cap is not None:
+                        cap.release()
 
             track_desc = self.identity_engine.build_track_descriptor(
                 track_id=tid, obs_features=obs_feat_list
@@ -360,6 +403,9 @@ class CatalogIntelligenceService:
                 for o in track_obs_list
             }
             track_descriptors.append(track_desc)
+            if float(job.progress_percent or 0.0) < 85.0:
+                track_pct = 70.0 + (float(track_step) / float(total_track_count)) * 7.0
+                update_job_progress_monotonic(db, job, track_pct, commit=False)
 
         db.commit()
 
@@ -375,8 +421,12 @@ class CatalogIntelligenceService:
         flagged_products_count = 0
 
         obs_lookup = {o.id: o for o in all_obs}
+        total_clusters = max(1, len(clusters))
 
-        for cluster in clusters:
+        for cluster_idx, cluster in enumerate(clusters, start=1):
+            if check_job_cancelled(db, video_job_id, cancel_check):
+                db.rollback()
+                raise JobCancelledError(f"VideoJob {video_job_id} cancelled during catalog synthesis.")
             cluster_obs = [obs_lookup[oid] for oid in cluster.observation_ids if oid in obs_lookup]
             rep_obs_in_cluster = [o for o in cluster_obs if o.is_representative_frame]
             if not rep_obs_in_cluster:
@@ -461,6 +511,31 @@ class CatalogIntelligenceService:
             if quality_report.needs_human_review:
                 flagged_products_count += 1
 
+            job_params = dict(job.processing_params_json or {})
+            job_catalog_mode = str(job_params.get("catalog_mode", "packaged_products"))
+            has_pkg_signal = any(
+                v != "unknown"
+                for v in (
+                    understanding.brand_candidate,
+                    understanding.barcode_or_qr,
+                    understanding.quantity_or_weight,
+                    understanding.variant_candidate,
+                )
+            )
+            merch_cls = classify_merchandise_evidence(
+                class_name=understanding.detected_category,
+                catalog_mode=job_catalog_mode,
+                has_verified_identity=understanding.is_verified_identity,
+                has_brand_or_barcode_or_quantity=has_pkg_signal,
+                observation_count=len(cluster_obs),
+                max_detection_confidence=max((o.detection_confidence for o in cluster_obs), default=0.80),
+            )
+            if (
+                merch_cls.role == MerchandiseClassificationRole.UNCERTAIN.value
+                and merch_cls.reason not in quality_report.review_reasons
+            ):
+                quality_report.review_reasons.append(merch_cls.reason)
+
             # Structured attributes dictionary for JSON field
             attrs_summary_dict = {
                 k: {
@@ -475,6 +550,17 @@ class CatalogIntelligenceService:
                     "has_conflict": v.has_conflict,
                 }
                 for k, v in understanding.attributes.items()
+            }
+            attrs_summary_dict["merchandise_classification"] = {
+                "value": merch_cls.role,
+                "is_known": True,
+                "is_verified_identity": False,
+                "confidence": merch_cls.confidence,
+                "method": "evidence_merchandise_classifier",
+                "source_observation_id": cluster.representative_observation_id,
+                "source_timestamp_sec": gate_obs.timestamp_sec,
+                "evidence": merch_cls.reason,
+                "has_conflict": False,
             }
 
             product_row = Product(
@@ -513,7 +599,15 @@ class CatalogIntelligenceService:
                 representative_image_path=cluster.representative_image_path,
                 visual_embedding_json=cluster.centroid_embedding,
                 color_histogram_json=cluster.centroid_color_histogram,
-                identity_evidence_json={**cluster.evidence, "catalog_role": "CATALOG_CANDIDATE"},
+                identity_evidence_json={
+                    **cluster.evidence,
+                    "catalog_role": "CATALOG_CANDIDATE",
+                    "merchandise_classification": merch_cls.role,
+                    "merchandise_reason": merch_cls.reason,
+                    "ocr_recognition_confidence": understanding.ocr_recognition_confidence,
+                    "brand_identification_confidence": understanding.brand_identification_confidence,
+                    "product_identity_confidence": understanding.product_identity_confidence,
+                },
                 quality_summary_json=quality_report.telemetry_summary,
                 review_status=quality_report.review_status,
                 review_reason=(
@@ -532,11 +626,20 @@ class CatalogIntelligenceService:
             db.flush()
 
             # Link observations, assets, and OCR records to this Product
+            cluster_obs_ids = [obs.id for obs in cluster_obs]
             for obs in cluster_obs:
                 obs.product_id = product_row.id
                 for asset in obs.assets:
                     asset.product_id = product_row.id
-                for ocr_rec in obs.ocr_records:
+            if cluster_obs_ids:
+                obs_ocr_rows = list(
+                    db.scalars(
+                        select(OCRResultRecord).where(
+                            OCRResultRecord.observation_id.in_(cluster_obs_ids)
+                        )
+                    ).all()
+                )
+                for ocr_rec in obs_ocr_rows:
                     ocr_rec.product_id = product_row.id
 
             # Persist ProductAttributeRecord rows
@@ -561,6 +664,9 @@ class CatalogIntelligenceService:
             for tid in cluster.track_ids:
                 track_to_product[tid] = product_row
             created_products.append(product_row)
+            if float(job.progress_percent or 0.0) < 85.0:
+                cluster_pct = 78.0 + (float(cluster_idx) / float(total_clusters)) * 6.0
+                update_job_progress_monotonic(db, job, cluster_pct, commit=False)
 
         # Step 5: Persist DuplicateCandidate records for AUTO_MERGED and AMBIGUOUS_NEEDS_REVIEW pairs
         auto_merged_count = 0

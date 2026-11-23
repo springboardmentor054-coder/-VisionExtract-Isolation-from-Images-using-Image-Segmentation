@@ -13,6 +13,7 @@ import {
   X,
 } from 'lucide-react';
 import { apiClient, type CancellableUploadHandle, uploadVideoCancellable } from '../api/client';
+import { isDemoMode } from '../api/demoProvider';
 import { ConfirmDialog, PageHeader, ProgressBar } from '../components/DesignSystem';
 import { ErrorBanner } from '../components/ErrorBanner';
 import { JobStatusBadge } from '../components/StatusBadge';
@@ -31,6 +32,7 @@ const WORKER_STAGE_STEPS = [
 ];
 
 export const UploadPage: React.FC = () => {
+  const demo = isDemoMode();
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const uploadHandleRef = useRef<CancellableUploadHandle | null>(null);
   const queryClient = useQueryClient();
@@ -218,10 +220,54 @@ export const UploadPage: React.FC = () => {
   return (
     <div className="space-y-6 max-w-5xl">
       <PageHeader
+        eyebrow={demo ? 'STATIC DEMO MODE' : 'INGESTION PIPELINE'}
         title="Video Ingestion & Processing Workspace"
-        badge="Streaming Upload + Worker Pipeline"
-        subtitle="Preview and validate raw product video, upload with live byte telemetry, and monitor real YOLOv8 + ByteTrack + ResNet34-UNet + EasyOCR + Agent execution."
+        badge={demo ? 'Live GPU Upload Disabled in Demo' : 'Streaming Upload + Worker Pipeline'}
+        subtitle="Preview and validate raw product video, upload with live byte telemetry, and monitor real YOLO11 + ByteTrack + SAM 2.1 + EasyOCR + Agent execution."
       />
+
+      {demo && (
+        <div
+          role="note"
+          className="rounded-lg border border-[#D4FF00]/40 bg-[#111114] p-5 space-y-3"
+        >
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="font-mono text-xs uppercase tracking-wider text-[#D4FF00] font-semibold">
+              Live GPU Processing Requires the Local Full-Stack Application
+            </div>
+            <span className="font-mono text-[10px] px-2 py-0.5 rounded-sm bg-[#D4FF00]/10 text-[#D4FF00] border border-[#D4FF00]/30">
+              No Fake Progress · Real Recorded Outputs Only
+            </span>
+          </div>
+          <p className="text-xs text-[#A1A1AA] leading-relaxed">
+            Video submission is disabled in this static Cloudflare Pages portfolio demo because live
+            YOLO11, SAM 2.1, EasyOCR, and local LLM inference require the FastAPI backend and CUDA
+            GPU runtime. Explore the five real recorded evaluation videos below:
+          </p>
+          <div className="flex flex-wrap items-center gap-2 pt-1">
+            <Link
+              to="/jobs/1"
+              className="signal-btn inline-flex items-center gap-1.5 px-3.5 py-2 rounded-sm font-mono text-xs uppercase tracking-wider"
+            >
+              <FileVideo className="w-3.5 h-3.5" />
+              Open 3-Panel Analysis Workspace
+            </Link>
+            <Link
+              to="/jobs"
+              className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-sm border border-[#2A2A32] bg-[#09090B] hover:border-[#D4FF00]/45 font-mono text-xs uppercase tracking-wider text-white"
+            >
+              Browse All 5 Recorded Jobs
+            </Link>
+            <Link
+              to="/catalog"
+              className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-sm border border-[#2A2A32] bg-[#09090B] hover:border-[#D4FF00]/45 font-mono text-xs uppercase tracking-wider text-white"
+            >
+              <Package className="w-3.5 h-3.5" />
+              Browse 25 Extracted Cutouts
+            </Link>
+          </div>
+        </div>
+      )}
 
       {clientError && <ErrorBanner title="Upload Validation / Server Error" message={clientError} />}
       {retryMutation.isError && (
@@ -455,11 +501,15 @@ export const UploadPage: React.FC = () => {
         <div className="flex justify-end">
           <button
             type="submit"
-            disabled={!selectedFile || isUploading}
-            className="inline-flex items-center gap-2 px-5 py-2.5 rounded-lg bg-gradient-to-r from-blue-600 to-violet-600 hover:from-blue-500 hover:to-violet-500 disabled:opacity-50 disabled:cursor-not-allowed text-sm font-semibold text-white transition-all"
+            disabled={demo || !selectedFile || isUploading}
+            className="signal-btn inline-flex items-center gap-2 px-5 py-2.5 rounded-sm disabled:opacity-40 disabled:cursor-not-allowed font-mono text-xs uppercase tracking-wider"
           >
             <UploadCloud className="w-4 h-4" />
-            {isUploading ? 'Uploading Video...' : 'Start Autonomous Extraction'}
+            {demo
+              ? 'Live Upload Disabled in Demo Mode'
+              : isUploading
+              ? 'Uploading Video...'
+              : 'Start Autonomous Extraction'}
           </button>
         </div>
       </form>

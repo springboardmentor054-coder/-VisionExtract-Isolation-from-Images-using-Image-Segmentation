@@ -380,6 +380,25 @@ export interface AgentEscalationSummary {
   created_at: string;
 }
 
+export interface AgentToolSchemaInfo {
+  name: string;
+  description: string;
+  parameters: Record<string, unknown>;
+}
+
+export interface AgentStatusResponse {
+  agent_mode: 'policy' | 'ollama' | 'openai_compat' | string;
+  provider: string;
+  model_name: string;
+  fallback_mode: string;
+  fallback_enabled: boolean;
+  provider_timeout_sec: number;
+  max_steps_per_product: number;
+  max_tool_calls_per_product: number;
+  max_retries_per_tool: number;
+  tools: AgentToolSchemaInfo[];
+}
+
 export interface AttributeCorrectionPayload {
   canonical_name?: string;
   category?: string;

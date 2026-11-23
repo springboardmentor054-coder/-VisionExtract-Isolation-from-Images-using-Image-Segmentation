@@ -206,12 +206,14 @@ class ProductIdentityEngine:
     ) -> np.ndarray:
         """
         Extract 512-D L2-normalized visual feature embedding using the ResNet34 encoder
-        from `ResNetUNet` (`src/model.py`). Masks out transparent background pixels with
-        ImageNet mean gray so background clutter does not distort product appearance similarity.
+        from `ResNetUNet` (`src/model.py`).
+        Uses foreground-masked spatial pooling (combining foreground average + max activation)
+        and channel mean-centering to remove positive-orthant ReLU bias and background clutter.
         """
         rgb, alpha_mask = self._load_rgb_and_mask(image_input)
         work_rgb = rgb.copy()
-        if alpha_mask is not None and np.any(alpha_mask > 0):
+        has_fg_mask = bool(alpha_mask is not None and int(np.sum(alpha_mask > 0)) >= 16)
+        if has_fg_mask and alpha_mask is not None:
             bg_mask = alpha_mask == 0
             work_rgb[bg_mask] = np.array([124, 116, 104], dtype=np.uint8)
 
@@ -219,7 +221,35 @@ class ProductIdentityEngine:
         tensor = augmented["image"].unsqueeze(0).to(self.unet_pipeline.device)
 
         with torch.inference_mode():
-            emb_tensor = self.unet_pipeline.model.extract_embedding(tensor)
+            if hasattr(self.unet_pipeline.model, "encode"):
+                _, _, _, _, x_4 = self.unet_pipeline.model.encode(tensor)
+                fh, fw = int(x_4.shape[2]), int(x_4.shape[3])
+                if has_fg_mask and alpha_mask is not None:
+                    mask_small = cv2.resize(
+                        alpha_mask.astype(np.float32),
+                        (fw, fh),
+                        interpolation=cv2.INTER_AREA,
+                    )
+                    mask_t = (
+                        torch.from_numpy(mask_small)
+                        .to(x_4.device, dtype=x_4.dtype)
+                        .unsqueeze(0)
+                        .unsqueeze(0)
+                    )
+                    mask_sum = torch.clamp(mask_t.sum(dim=(2, 3)), min=1e-5)
+                    avg_pool = (x_4 * mask_t).sum(dim=(2, 3)) / mask_sum
+                    masked_for_max = x_4 * (0.25 + 0.75 * (mask_t > 0.15).to(x_4.dtype))
+                    max_pool = torch.amax(masked_for_max, dim=(2, 3))
+                else:
+                    avg_pool = torch.mean(x_4, dim=(2, 3))
+                    max_pool = torch.amax(x_4, dim=(2, 3))
+
+                pooled = 0.65 * avg_pool + 0.35 * max_pool
+                # Channel mean-centering removes constant non-negative ReLU floor across unrelated objects
+                centered = pooled - torch.mean(pooled, dim=1, keepdim=True)
+                emb_tensor = torch.nn.functional.normalize(centered, p=2, dim=1)
+            else:
+                emb_tensor = self.unet_pipeline.model.extract_embedding(tensor)
             emb_np = emb_tensor.squeeze(0).detach().cpu().numpy().astype(np.float32)
 
         norm = float(np.linalg.norm(emb_np))
@@ -372,6 +402,7 @@ class ProductIdentityEngine:
             # from duplicate overlapping detector boxes on the exact same object (IoU >= 0.50).
             if desc_a.frame_bboxes and desc_b.frame_bboxes:
                 ious: List[float] = []
+                center_dists: List[float] = []
                 for fidx in common_frames:
                     ba = desc_a.frame_bboxes.get(fidx)
                     bb = desc_b.frame_bboxes.get(fidx)
@@ -385,8 +416,15 @@ class ProductIdentityEngine:
                     union = area_a + area_b - inter
                     if union > 0.0:
                         ious.append(inter / union)
+                    cxa, cya = 0.5 * (ba[0] + ba[2]), 0.5 * (ba[1] + ba[3])
+                    cxb, cyb = 0.5 * (bb[0] + bb[2]), 0.5 * (bb[1] + bb[3])
+                    center_dists.append(
+                        float(np.hypot(cxa - cxb, cya - cyb)) / max(100.0, frame_diag_px)
+                    )
                 if ious and float(np.mean(ious)) >= 0.50:
                     return round(float(np.mean(ious)), 4), False, round(spatial_jump_ratio, 4), 0.0
+                if center_dists:
+                    spatial_jump_ratio = float(np.mean(center_dists))
             return 0.0, True, round(spatial_jump_ratio, 4), 0.0
 
         spatial_score = float(np.clip(1.0 - spatial_jump_ratio, 0.0, 1.0))
@@ -631,14 +669,67 @@ class ProductIdentityEngine:
                     f"Cross-category proxy match ('{desc_a.coco_class_name}' vs '{desc_b.coco_class_name}') requires human verification"
                 )
 
-        # Hard conflicts (incompatible categories, conflicting barcodes, conflicting brands/quantities)
-        # mean the two products are definitively distinct
-        hard_conflict = any(
-            r.startswith("Incompatible detector categories")
-            or r.startswith("Conflicting barcodes")
-            or r.startswith("Conflicting OCR brand")
-            or r.startswith("Conflicting visible quantities")
-            for r in veto_reasons
+        # Evaluate multi-frame spatial-temporal co-occurrence cannot-link evidence:
+        # When two tracks are simultaneously visible in the same frame(s) with verified disjoint
+        # bounding boxes (IoU < 0.18 and spatial center separation >= 0.08 * frame_diag), they are
+        # physically separate objects (`cannot_link = True`, never AUTO_MERGED).
+        # If they co-occur with disjoint boxes across >= 2 frames (or have no shared OCR/barcode SKU identity
+        # across co-occurring disjoint frames), classify directly as DISTINCT_SEPARATED rather than
+        # generating false duplicate warnings on multi-instance scenes (e.g. multiple cups on a table).
+        cooccurring_disjoint_frames = 0
+        if simultaneous_overlap and desc_a.frame_bboxes and desc_b.frame_bboxes:
+            common_f = set(desc_a.frame_indices) & set(desc_b.frame_indices)
+            for fidx in common_f:
+                ba = desc_a.frame_bboxes.get(fidx)
+                bb = desc_b.frame_bboxes.get(fidx)
+                if ba is None or bb is None:
+                    continue
+                ix1, iy1 = max(ba[0], bb[0]), max(ba[1], bb[1])
+                ix2, iy2 = min(ba[2], bb[2]), min(ba[3], bb[3])
+                inter = max(0.0, ix2 - ix1) * max(0.0, iy2 - iy1)
+                area_a = max(0.0, ba[2] - ba[0]) * max(0.0, ba[3] - ba[1])
+                area_b = max(0.0, bb[2] - bb[0]) * max(0.0, bb[3] - bb[1])
+                union = area_a + area_b - inter
+                iou_f = (inter / union) if union > 0.0 else 0.0
+                cxa, cya = 0.5 * (ba[0] + ba[2]), 0.5 * (ba[1] + ba[3])
+                cxb, cyb = 0.5 * (bb[0] + bb[2]), 0.5 * (bb[1] + bb[3])
+                cdist = float(np.hypot(cxa - cxb, cya - cyb)) / max(100.0, frame_diag_px)
+                if iou_f < 0.18 and cdist >= 0.08:
+                    cooccurring_disjoint_frames += 1
+
+        has_shared_sku_text_or_barcode = bool(
+            (both_have_ocr and ocr_sim >= 0.75)
+            or (
+                desc_a.barcode_value != "unknown"
+                and desc_a.barcode_value == desc_b.barcode_value
+            )
+        )
+        cannot_link_cooccurrence = bool(
+            simultaneous_overlap
+            and (
+                cooccurring_disjoint_frames >= 2
+                or (cooccurring_disjoint_frames >= 1 and not has_shared_sku_text_or_barcode)
+            )
+        )
+
+        # Hard conflicts (incompatible categories, conflicting barcodes, conflicting brands/quantities,
+        # or verified multi-frame/unbranded physical co-occurrence with disjoint bounding boxes)
+        # mean the two tracks are definitively distinct physical objects.
+        hard_conflict = (
+            cannot_link_cooccurrence
+            or any(
+                r.startswith("Incompatible detector categories")
+                or r.startswith("Conflicting barcodes")
+                or r.startswith("Conflicting OCR brand")
+                or r.startswith("Conflicting visible quantities")
+                for r in veto_reasons
+            )
+        )
+
+        cannot_link = bool(
+            hard_conflict
+            or simultaneous_overlap
+            or any(r.startswith("Implausible spatial jump") for r in veto_reasons)
         )
 
         # Identical barcode override (when no simultaneous frame conflict and compatible category)
@@ -646,12 +737,12 @@ class ProductIdentityEngine:
             desc_a.barcode_value != "unknown"
             and desc_a.barcode_value == desc_b.barcode_value
             and compatible_cat
-            and not simultaneous_overlap
+            and not cannot_link
         )
 
         if hard_conflict:
             decision = "DISTINCT_SEPARATED"
-        elif (composite >= cfg.auto_merge_threshold and len(veto_reasons) == 0) or identical_barcode:
+        elif (composite >= cfg.auto_merge_threshold and len(veto_reasons) == 0 and not cannot_link) or identical_barcode:
             decision = "AUTO_MERGED"
         elif composite >= cfg.ambiguous_review_threshold or (
             emb_sim >= 0.78 and col_sim >= 0.65 and not hard_conflict
@@ -693,6 +784,8 @@ class ProductIdentityEngine:
             "both_have_ocr": both_have_ocr,
             "spatial_temporal_score": st_score,
             "simultaneous_frame_overlap": simultaneous_overlap,
+            "cooccurring_disjoint_frames": cooccurring_disjoint_frames,
+            "cannot_link": cannot_link,
             "overlapping_frames_count": overlap_count,
             "frame_range_a": [min(desc_a.frame_indices), max(desc_a.frame_indices)] if desc_a.frame_indices else [],
             "frame_range_b": [min(desc_b.frame_indices), max(desc_b.frame_indices)] if desc_b.frame_indices else [],
@@ -745,7 +838,14 @@ class ProductIdentityEngine:
                 eval_lookup[(db.track_id, da.track_id)] = ev
 
         # Complete-linkage greedy merging sorted by descending composite_similarity:
-        # two clusters merge ONLY if EVERY pair of tracks across the two clusters achieved AUTO_MERGED.
+        # two clusters merge ONLY if EVERY pair of tracks across the two clusters achieved AUTO_MERGED
+        # AND no cross-pair violates an explicit cannot-link constraint.
+        cannot_link_pairs: Set[Tuple[int, int]] = set()
+        for ev in pairwise_evals:
+            if ev.evidence.get("cannot_link") or ev.decision == "DISTINCT_SEPARATED":
+                cannot_link_pairs.add((ev.track_a_id, ev.track_b_id))
+                cannot_link_pairs.add((ev.track_b_id, ev.track_a_id))
+
         clusters_tids: List[List[int]] = [[d.track_id] for d in track_descriptors]
         auto_merge_pairs = sorted(
             [e for e in pairwise_evals if e.decision == "AUTO_MERGED"],
@@ -761,8 +861,13 @@ class ProductIdentityEngine:
 
             cluster_a = clusters_tids[ca_idx]
             cluster_b = clusters_tids[cb_idx]
-            # Verify complete-linkage: every cross-pair must be AUTO_MERGED
-            all_compatible = all(
+            # Verify complete-linkage and zero cannot-link constraint violations across all cross-pairs
+            has_cannot_link = any(
+                (ta, tb) in cannot_link_pairs
+                for ta in cluster_a
+                for tb in cluster_b
+            )
+            all_compatible = (not has_cannot_link) and all(
                 eval_lookup[(ta, tb)].decision == "AUTO_MERGED"
                 for ta in cluster_a
                 for tb in cluster_b

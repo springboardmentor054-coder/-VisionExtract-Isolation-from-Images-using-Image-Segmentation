@@ -8,11 +8,52 @@ from fastapi import APIRouter, Depends, HTTPException, Query
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
+from backend.app.agents.extraction_agent import (
+    AGENT_TOOL_DEFINITIONS,
+    ProductExtractionAgent,
+    detect_available_ollama_models,
+)
+from backend.app.config import settings
 from backend.app.database import get_db
 from backend.app.models.entities import AgentExecutionLog, Product, ReviewStatus, VideoJob
 from backend.app.schemas.catalog import AgentExecutionLogResponse
 
 router = APIRouter(prefix="/api/v1/agent", tags=["Agent Orchestration"])
+
+
+@router.get("/status")
+def get_agent_status() -> Dict[str, Any]:
+    """Return active agent mode, provider/model configuration, registered tools, and safety limits."""
+    mode = str(getattr(settings, "agent_mode", "policy") or "policy").strip().lower()
+    if mode not in ("policy", "ollama", "openai_compat"):
+        mode = "policy"
+    configured_llm = str(getattr(settings, "agent_llm_model", "qwen2.5:3b"))
+    available_local = detect_available_ollama_models() if mode == "ollama" else []
+    resolved_llm = configured_llm
+    if mode == "ollama" and available_local and configured_llm not in available_local:
+        resolved_llm = available_local[0]
+    model_name = (
+        ProductExtractionAgent.POLICY_MODEL_NAME
+        if mode == "policy"
+        else resolved_llm
+    )
+    return {
+        "agent_mode": mode,
+        "provider": "deterministic_policy" if mode == "policy" else mode,
+        "model_name": model_name,
+        "configured_llm_model": configured_llm,
+        "available_local_models": available_local,
+        "fallback_mode": "policy",
+        "fallback_enabled": True,
+        "provider_timeout_sec": float(getattr(settings, "agent_provider_timeout_sec", 30.0)),
+        "max_steps_per_product": int(getattr(settings, "agent_max_steps_per_product", 8)),
+        "max_tool_calls_per_product": int(getattr(settings, "agent_max_tool_calls_per_product", 6)),
+        "max_retries_per_tool": int(getattr(settings, "agent_max_retries_per_tool", 2)),
+        "tools": [
+            {"name": t["function"]["name"], "description": t["function"]["description"]}
+            for t in AGENT_TOOL_DEFINITIONS
+        ],
+    }
 
 
 @router.get("/logs", response_model=List[AgentExecutionLogResponse])

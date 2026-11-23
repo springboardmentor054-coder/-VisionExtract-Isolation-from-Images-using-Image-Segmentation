@@ -47,7 +47,14 @@ class Settings(BaseSettings):
     def auth_is_enforced(self) -> bool:
         return bool(self.configured_token or self.public_deployment_mode)
 
+    agent_mode: str = "policy"  # "policy" (default deterministic) | "ollama" | "openai_compat"
+    agent_llm_model: str = "qwen2.5:3b"
+    agent_ollama_base_url: str = "http://127.0.0.1:11434"
+    agent_openai_base_url: str = "http://127.0.0.1:11434/v1"
+    agent_openai_api_key: Optional[str] = None
+    agent_provider_timeout_sec: float = 30.0
     agent_max_steps_per_product: int = 6
+    agent_max_tool_calls_per_product: int = 6
     agent_max_retries_per_tool: int = 2
     agent_product_timeout_sec: float = 45.0
     worker_poll_interval_sec: float = 0.5
@@ -82,6 +89,7 @@ class Settings(BaseSettings):
     yolo_default_conf: float = 0.20
     yolo_default_iou: float = 0.55
     default_max_sampled_frames: int = 24
+    frame_cache_max_mb: float = 256.0
 
     model_config = SettingsConfigDict(
         env_prefix="VISIONEXTRACT_",

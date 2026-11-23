@@ -35,7 +35,17 @@ from backend.app.config import settings
 from backend.app.database import SessionLocal
 from backend.app.models.entities import JobStatus, VideoJob
 from backend.app.services.catalog_intelligence_service import CatalogIntelligenceService
-from backend.app.services.video_pipeline_service import VideoExtractionPipelineService
+from backend.app.services.gpu_coordinator import (
+    gpu_execution_lock,
+    register_shared_segmentation_service,
+    release_cuda_cache_safely,
+)
+from backend.app.services.video_pipeline_service import (
+    JobCancelledError,
+    VideoExtractionPipelineService,
+    update_job_progress_monotonic,
+)
+from backend.app.services.video_service import BoundedFrameCache
 
 logger = logging.getLogger(__name__)
 
@@ -90,6 +100,9 @@ class PersistentVideoWorker:
     def _ensure_services(self) -> None:
         if self._pipeline_svc is None:
             self._pipeline_svc = self._pipeline_factory()
+            seg_svc = getattr(self._pipeline_svc, "segmentation_service", None)
+            if seg_svc is not None:
+                register_shared_segmentation_service(seg_svc)
         if self._catalog_svc is None:
             if self._catalog_factory is not None:
                 self._catalog_svc = self._catalog_factory()
@@ -308,6 +321,48 @@ class PersistentVideoWorker:
         db.commit()
         logger.info(f"[job_id={job_id} worker={self.worker_id}] Cancelled cleanly in {job.processing_time_sec}s")
 
+    def _get_yolo_service_for_mode(self, requested_det_mode: str) -> Any:
+        """
+        Return a `YOLOSegmentationService` for `requested_det_mode` using a bounded
+        single-entry cache so switching detector modes never accumulates multiple
+        YOLO models on a 6 GB GPU. Serialized with `gpu_execution_lock`.
+        """
+        from backend.app.services.yolo_service import YOLOSegmentationService
+
+        mode = str(requested_det_mode or "").strip().lower()
+        current_svc = getattr(self._pipeline_svc, "yolo_service", None)
+        if not mode or mode not in YOLOSegmentationService.VALID_DETECTOR_MODES:
+            return current_svc
+
+        if current_svc is not None and getattr(current_svc, "detector_mode", None) == mode:
+            self._yolo_mode_cache = {mode: current_svc}
+            return current_svc
+
+        with gpu_execution_lock(f"yolo_model_switch:{mode}"):
+            cache = getattr(self, "_yolo_mode_cache", None)
+            if cache is not None and mode in cache and len(cache) == 1:
+                self._pipeline_svc.yolo_service = cache[mode]
+                return cache[mode]
+
+            # Evict inactive cached YOLO model(s) before allocating the new detector mode
+            if cache is not None:
+                cache.clear()
+            if self._pipeline_svc is not None and hasattr(self._pipeline_svc, "yolo_service"):
+                self._pipeline_svc.yolo_service = None
+            current_svc = None
+            release_cuda_cache_safely()
+
+            new_svc = YOLOSegmentationService(detector_mode=mode)
+            self._yolo_mode_cache = {mode: new_svc}
+            if self._pipeline_svc is not None:
+                self._pipeline_svc.yolo_service = new_svc
+            logger.info(
+                "[worker=%s] Switched active YOLO detector mode to '%s' (bounded cache size=1).",
+                self.worker_id,
+                mode,
+            )
+            return new_svc
+
     def execute_claimed_job(self, job_id: int) -> None:
         """Run the full Extraction -> Identity/OCR -> Agentic Orchestration pipeline for a claimed job."""
         self._ensure_services()
@@ -330,23 +385,7 @@ class PersistentVideoWorker:
             top_k_per_track = int(params.get("top_k_per_track", 2))
             requested_det_mode = str(params.get("detector_mode") or "").strip().lower()
             if requested_det_mode and hasattr(self._pipeline_svc, "yolo_service"):
-                from backend.app.services.yolo_service import YOLOSegmentationService
-
-                if (
-                    requested_det_mode in YOLOSegmentationService.VALID_DETECTOR_MODES
-                    and self._pipeline_svc.yolo_service.detector_mode != requested_det_mode
-                ):
-                    cache = getattr(self, "_yolo_mode_cache", None)
-                    if cache is None:
-                        self._yolo_mode_cache = {
-                            self._pipeline_svc.yolo_service.detector_mode: self._pipeline_svc.yolo_service
-                        }
-                        cache = self._yolo_mode_cache
-                    if requested_det_mode not in cache:
-                        cache[requested_det_mode] = YOLOSegmentationService(
-                            detector_mode=requested_det_mode
-                        )
-                    self._pipeline_svc.yolo_service = cache[requested_det_mode]
+                self._get_yolo_service_for_mode(requested_det_mode)
 
             # Stage 1 & 2: Video validation, YOLO + ByteTrack, Frame Quality, Hybrid Segmentation
             if self._is_job_cancelled(db, job_id):
@@ -354,43 +393,60 @@ class PersistentVideoWorker:
                 return
 
             job.status = JobStatus.PROCESSING
-            job.current_stage = "VIDEO_DETECTION_TRACKING_AND_SEGMENTATION"
-            job.progress_percent = 15.0
-            db.commit()
+            update_job_progress_monotonic(
+                db,
+                job,
+                15.0,
+                stage="VIDEO_DETECTION_TRACKING_AND_SEGMENTATION",
+                commit=True,
+            )
             logger.info(f"[job_id={job_id} worker={self.worker_id}] Stage=VIDEO_DETECTION_TRACKING_AND_SEGMENTATION")
 
-            t_stage1 = time.perf_counter()
-            self._pipeline_svc.process_video(
-                db=db,
-                video_path=job.file_path,
-                sample_every_n_frames=sample_every_n,
-                target_fps=target_fps,
-                max_sampled_frames=max_sampled_frames,
-                conf_threshold=conf_threshold,
-                iou_threshold=iou_threshold,
-                only_product_candidates=only_product_candidates,
-                top_k_per_track=top_k_per_track,
-                existing_job_id=job.id,
-                finalize_job_status=False,
-                catalog_mode=catalog_mode,
-                uniform_coverage=True,
-            )
-            seg_ms = round((time.perf_counter() - t_stage1) * 1000.0, 1)
+            job_frame_cache = BoundedFrameCache(max_memory_mb=settings.frame_cache_max_mb)
+            try:
+                t_stage1 = time.perf_counter()
+                self._pipeline_svc.process_video(
+                    db=db,
+                    video_path=job.file_path,
+                    sample_every_n_frames=sample_every_n,
+                    target_fps=target_fps,
+                    max_sampled_frames=max_sampled_frames,
+                    conf_threshold=conf_threshold,
+                    iou_threshold=iou_threshold,
+                    only_product_candidates=only_product_candidates,
+                    top_k_per_track=top_k_per_track,
+                    existing_job_id=job.id,
+                    finalize_job_status=False,
+                    catalog_mode=catalog_mode,
+                    uniform_coverage=True,
+                    frame_cache=job_frame_cache,
+                )
+                seg_ms = round((time.perf_counter() - t_stage1) * 1000.0, 1)
 
-            if self._is_job_cancelled(db, job_id):
-                self._finalize_cancelled_job(db, job_id, job_start)
-                return
+                if self._is_job_cancelled(db, job_id):
+                    self._finalize_cancelled_job(db, job_id, job_start)
+                    return
 
-            # Stage 3: Identity Resolution, EasyOCR, Grounded Attributes & Quality Routing
-            job = db.get(VideoJob, job_id)
-            job.current_stage = "IDENTITY_OCR_AND_UNDERSTANDING"
-            job.progress_percent = 70.0
-            db.commit()
-            logger.info(f"[job_id={job_id} worker={self.worker_id}] Stage=IDENTITY_OCR_AND_UNDERSTANDING (pipeline_ms={seg_ms})")
+                # Stage 3: Identity Resolution, EasyOCR, Grounded Attributes & Quality Routing
+                job = db.get(VideoJob, job_id)
+                update_job_progress_monotonic(
+                    db,
+                    job,
+                    70.0,
+                    stage="IDENTITY_OCR_AND_UNDERSTANDING",
+                    commit=True,
+                )
+                logger.info(f"[job_id={job_id} worker={self.worker_id}] Stage=IDENTITY_OCR_AND_UNDERSTANDING (pipeline_ms={seg_ms})")
 
-            t_stage2 = time.perf_counter()
-            self._catalog_svc.build_products_for_video_job(db=db, video_job_id=job.id)
-            cat_ms = round((time.perf_counter() - t_stage2) * 1000.0, 1)
+                t_stage2 = time.perf_counter()
+                self._catalog_svc.build_products_for_video_job(
+                    db=db,
+                    video_job_id=job.id,
+                    frame_cache=job_frame_cache,
+                )
+                cat_ms = round((time.perf_counter() - t_stage2) * 1000.0, 1)
+            finally:
+                job_frame_cache.clear()
 
             if self._is_job_cancelled(db, job_id):
                 self._finalize_cancelled_job(db, job_id, job_start)
@@ -398,20 +454,27 @@ class PersistentVideoWorker:
 
             # Stage 4: Stateful Autonomous Product Extraction Agent
             job = db.get(VideoJob, job_id)
-            job.current_stage = "AGENTIC_ORCHESTRATION"
-            job.progress_percent = 85.0
-            db.commit()
+            update_job_progress_monotonic(
+                db,
+                job,
+                85.0,
+                stage="AGENTIC_ORCHESTRATION",
+                commit=True,
+            )
             logger.info(f"[job_id={job_id} worker={self.worker_id}] Stage=AGENTIC_ORCHESTRATION (catalog_ms={cat_ms})")
 
             t_stage3 = time.perf_counter()
             self._agent.run_for_video_job(db=db, video_job_id=job.id)
             agent_ms = round((time.perf_counter() - t_stage3) * 1000.0, 1)
 
+            if self._is_job_cancelled(db, job_id):
+                self._finalize_cancelled_job(db, job_id, job_start)
+                return
+
             # Finalize
             job = db.get(VideoJob, job_id)
             job.status = JobStatus.COMPLETED
-            job.current_stage = "COMPLETED"
-            job.progress_percent = 100.0
+            update_job_progress_monotonic(db, job, 100.0, stage="COMPLETED", commit=False)
             job.processing_time_sec = round(time.perf_counter() - job_start, 4)
             job.completed_at = datetime.now(timezone.utc)
             job.worker_lock_id = None
@@ -421,6 +484,9 @@ class PersistentVideoWorker:
                 f"[job_id={job_id} worker={self.worker_id}] Completed in {job.processing_time_sec}s "
                 f"(vision_ms={seg_ms}, catalog_ms={cat_ms}, agent_ms={agent_ms})"
             )
+        except JobCancelledError:
+            db.rollback()
+            self._finalize_cancelled_job(db, job_id, job_start)
         except Exception as exc:
             logger.exception(f"Worker {self.worker_id} failed VideoJob {job_id}: {exc}")
             db.rollback()

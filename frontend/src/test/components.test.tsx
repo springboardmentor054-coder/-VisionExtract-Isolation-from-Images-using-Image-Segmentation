@@ -9,6 +9,8 @@ import { UploadPage } from '../pages/UploadPage';
 import { CatalogPage } from '../pages/CatalogPage';
 import { ReviewWorkbenchPage } from '../pages/ReviewWorkbenchPage';
 import { AgentActivityPage } from '../pages/AgentActivityPage';
+import { LandingPage } from '../pages/LandingPage';
+import { ExportsPage } from '../pages/ExportsPage';
 import { PipelineDiagram } from '../components/PipelineDiagram';
 import { ImageCompareSlider } from '../components/ImageCompareSlider';
 import { ExtractionEvidenceGallery } from '../components/ExtractionEvidenceGallery';
@@ -20,6 +22,11 @@ import {
 } from '../components/VideoOverlayCanvas';
 import { ToastProvider } from '../components/ToastContext';
 import { ApiError, apiClient, getSafeAssetFileUrl } from '../api/client';
+import {
+  buildDemoCatalogExport,
+  resetDemoState,
+  setDemoModeOverride,
+} from '../api/demoProvider';
 import type { Product, ProductObservation } from '../types/api';
 
 function wrapWithProviders(ui: React.ReactElement, initialRoute = '/') {
@@ -133,7 +140,10 @@ describe('VisionExtract Frontend Critical Components & Contracts', () => {
     expect(screen.getByText(/Heuristic Pipeline Score/i)).toBeInTheDocument();
 
     fireEvent.click(screen.getByRole('button', { name: 'Original Crops' }));
-    expect(screen.getByRole('button', { name: 'Original Crops' })).toHaveClass('bg-blue-600');
+    expect(screen.getByRole('button', { name: 'Original Crops' })).toHaveAttribute(
+      'aria-pressed',
+      'true'
+    );
   });
 
   it('surfaces HTTP 409 concurrency conflicts in ReviewWorkbenchPage without silent overwrite', async () => {
@@ -470,5 +480,135 @@ describe('VisionExtract Frontend Critical Components & Contracts', () => {
     expect(Number(fpsInput.value)).toBe(4.0);
     expect(Number(framesInput.value)).toBe(24);
     expect(Number(confInput.value)).toBe(0.20);
+  });
+
+  it('displays active agent mode, provider/model telemetry, evidence references, and fallback events in AgentActivityPage', async () => {
+    vi.spyOn(apiClient, 'getAgentStatus').mockResolvedValue({
+      agent_mode: 'ollama',
+      provider: 'ollama',
+      model_name: 'qwen2.5:3b',
+      fallback_mode: 'policy',
+      fallback_enabled: true,
+      provider_timeout_sec: 6.0,
+      max_steps_per_product: 6,
+      max_tool_calls_per_product: 6,
+      max_retries_per_tool: 2,
+      tools: [
+        { name: 'inspect_product_evidence', description: 'Inspect evidence', parameters: {} },
+        { name: 'propose_catalog_decision', description: 'Propose decision', parameters: {} },
+      ],
+    });
+    vi.spyOn(apiClient, 'listAgentLogs').mockResolvedValue([
+      {
+        id: 19,
+        video_job_id: 2,
+        product_id: 205,
+        step_index: 1,
+        state_before: 'INSPECTING',
+        state_after: 'INSPECTING',
+        selected_action: 'fallback_to_policy',
+        tool_name: 'DeterministicPolicyFallback',
+        tool_input_json: { failed_mode: 'ollama', model: 'qwen2.5:3b' },
+        tool_output_json: { fallback_triggered: true },
+        decision_reason: 'LLM provider timed out; falling back to deterministic policy engine.',
+        evidence_snapshot_json: {
+          agent_mode: 'ollama',
+          provider_used: 'policy_fallback',
+          model_name: 'deterministic-policy-fsm-v4',
+          fallback_triggered: true,
+          decision_confidence: 0.91,
+          merchandise_classification: 'PRODUCT',
+          evidence_references: {
+            observation_ids: [401, 402],
+            ocr_tokens: ['VERDE', '500ml'],
+          },
+        },
+        retry_number: 0,
+        succeeded: true,
+        error_message: 'TimeoutError',
+        duration_ms: 12.4,
+        created_at: new Date().toISOString(),
+      },
+    ]);
+
+    wrapWithProviders(<AgentActivityPage />);
+
+    expect(await screen.findByText(/Mode: ollama/i)).toBeInTheDocument();
+    expect(screen.getByText(/ollama · qwen2.5:3b/i)).toBeInTheDocument();
+    expect(screen.getByText(/Fallback → Policy/i)).toBeInTheDocument();
+    expect(screen.getByText(/Evidence Obs: #401, #402/i)).toBeInTheDocument();
+    expect(screen.getByText(/OCR Evidence: VERDE \| 500ml/i)).toBeInTheDocument();
+  });
+
+  it('operates end-to-end in Static Demo Mode with zero backend fetch calls, browser-local edits, reset, and JSON/CSV export', async () => {
+    const fetchSpy = vi.spyOn(globalThis, 'fetch');
+    setDemoModeOverride(true);
+    resetDemoState();
+    try {
+      // 1) Asset URLs resolve to static public demo paths (not /api/v1/assets/...)
+      expect(getSafeAssetFileUrl(1)).toMatch(/^\/demo\/assets\/asset_1\.(jpg|png)$/);
+      expect(getSafeAssetFileUrl(999999)).toBeNull();
+
+      // 2) Real recorded dataset loads 5 jobs and 25 products with zero fetch calls
+      const jobs = await apiClient.listJobs();
+      expect(jobs.length).toBe(5);
+      const paged = await apiClient.listProductsPaged({ limit: 50, offset: 0 });
+      expect(paged.total).toBe(25);
+      expect(paged.items.length).toBe(25);
+
+      // 3) Browser-local attribute correction persists in sessionStorage & increments version
+      const firstProd = paged.items[0];
+      const updated = await apiClient.correctProductAttributes(firstProd.id, {
+        brand: 'DEMO_VERIFIED_BRAND',
+        corrected_by: 'portfolio_visitor',
+        correction_reason: 'Demo mode edit verification',
+        expected_version: firstProd.version,
+      });
+      expect(updated.brand).toBe('DEMO_VERIFIED_BRAND');
+      expect(updated.version).toBe(firstProd.version + 1);
+      expect(updated.correction_history.length).toBe(1);
+
+      // 4) Client-side JSON and CSV exports include the browser-local correction
+      const jsonExport = buildDemoCatalogExport('/api/v1/exports/catalog.json', (s, d) => new ApiError(s, d));
+      expect(jsonExport.filename).toBe('visionextract_demo_catalog.json');
+      const csvExport = buildDemoCatalogExport('/api/v1/exports/catalog.csv', (s, d) => new ApiError(s, d));
+      expect(csvExport.filename).toBe('visionextract_demo_catalog.csv');
+
+      // 5) Reset Demo restores pristine recorded dataset
+      resetDemoState();
+      const restored = await apiClient.getProduct(firstProd.id);
+      expect(restored.brand).toBe(firstProd.brand);
+      expect(restored.version).toBe(firstProd.version);
+
+      // 6) LandingPage, UploadPage (disabled submit), and ExportsPage render cleanly in Demo Mode
+      wrapWithProviders(<LandingPage />);
+      expect(await screen.findByText(/Raw video in\./i)).toBeInTheDocument();
+      expect(screen.getByRole('link', { name: /Explore Demo/i })).toBeInTheDocument();
+
+      wrapWithProviders(<UploadPage />);
+      expect(
+        await screen.findByText(/Live GPU Processing Requires the Local Full-Stack Application/i)
+      ).toBeInTheDocument();
+      expect(
+        screen.getByRole('button', { name: /Live Upload Disabled in Demo Mode/i })
+      ).toBeDisabled();
+
+      wrapWithProviders(<ExportsPage />);
+      expect(await screen.findByText(/Local Backend Only/i)).toBeInTheDocument();
+
+      // Zero backend API requests made in Demo Mode
+      expect(fetchSpy).not.toHaveBeenCalled();
+    } finally {
+      resetDemoState();
+      setDemoModeOverride(null);
+    }
+
+    // 7) Disabling Demo Mode preserves original live API client URL behavior
+    setDemoModeOverride(false);
+    try {
+      expect(getSafeAssetFileUrl(42)).toBe('/api/v1/assets/42/file');
+    } finally {
+      setDemoModeOverride(null);
+    }
   });
 });

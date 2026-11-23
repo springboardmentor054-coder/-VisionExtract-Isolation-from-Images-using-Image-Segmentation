@@ -37,7 +37,7 @@ import logging
 import os
 from pathlib import Path
 import sys
-from typing import Any, Optional, Tuple
+from typing import Any, Dict, List, Optional, Tuple
 
 import cv2
 import numpy as np
@@ -45,6 +45,7 @@ from PIL import Image
 import torch
 
 from backend.app.config import settings
+from backend.app.services.gpu_coordinator import gpu_execution_lock
 from backend.app.services.yolo_service import DetectionInstance
 
 PROJECT_ROOT = settings.project_root
@@ -83,6 +84,7 @@ class HybridSegmentationOutput:
     rgba_file_size_bytes: int
     border_leakage_ratio: float = 0.0
     largest_component_ratio: float = 1.0
+    mask_source: str = "real_instance_mask"
 
 
 class HybridSegmentationService:
@@ -149,6 +151,27 @@ class HybridSegmentationService:
                 keep |= (labels == lbl_idx)
         return np.where(keep, mask_soft, 0.0).astype(np.float32)
 
+    def _postprocess_sam2_full_mask(
+        self,
+        sm_raw: np.ndarray,
+        frame_h: int,
+        frame_w: int,
+        rx1: int,
+        ry1: int,
+        rx2: int,
+        ry2: int,
+        bbox_support: np.ndarray,
+    ) -> Optional[np.ndarray]:
+        roi_h, roi_w = ry2 - ry1, rx2 - rx1
+        sm = sm_raw.astype(np.float32)
+        if sm.shape[:2] != (frame_h, frame_w):
+            sm = cv2.resize(sm, (frame_w, frame_h), interpolation=cv2.INTER_LINEAR)
+        sam_roi = np.clip(sm[ry1:ry2, rx1:rx2], 0.0, 1.0)
+        if sam_roi.shape[:2] != (roi_h, roi_w):
+            return None
+        sam_roi = sam_roi * bbox_support
+        return self._filter_small_components(sam_roi, min_rel_area=0.05)
+
     def _segment_with_sam2_roi(
         self,
         frame_bgr: np.ndarray,
@@ -163,28 +186,143 @@ class HybridSegmentationService:
         if sam_model is None:
             return None
         frame_h, frame_w = frame_bgr.shape[:2]
-        roi_h, roi_w = ry2 - ry1, rx2 - rx1
         try:
-            sam_res = sam_model.predict(
-                source=frame_bgr,
-                bboxes=[list(detection.bbox_xyxy)],
-                verbose=False,
-            )[0]
-            if sam_res.masks is None or len(sam_res.masks.data) == 0:
-                return None
-            sm = sam_res.masks.data[0].detach().cpu().numpy().astype(np.float32)
-            if sm.shape[:2] != (frame_h, frame_w):
-                sm = cv2.resize(sm, (frame_w, frame_h), interpolation=cv2.INTER_LINEAR)
-            sam_roi = np.clip(sm[ry1:ry2, rx1:rx2], 0.0, 1.0)
-            if sam_roi.shape[:2] != (roi_h, roi_w):
-                return None
-            sam_roi = sam_roi * bbox_support
-            return self._filter_small_components(sam_roi, min_rel_area=0.05)
+            with gpu_execution_lock("sam2_single_roi"):
+                sam_res = sam_model.predict(
+                    source=frame_bgr,
+                    bboxes=[list(detection.bbox_xyxy)],
+                    verbose=False,
+                )[0]
+                if sam_res.masks is None or len(sam_res.masks.data) == 0:
+                    return None
+                sm = sam_res.masks.data[0].detach().cpu().numpy()
+            return self._postprocess_sam2_full_mask(
+                sm_raw=sm,
+                frame_h=frame_h,
+                frame_w=frame_w,
+                rx1=rx1,
+                ry1=ry1,
+                rx2=rx2,
+                ry2=ry2,
+                bbox_support=bbox_support,
+            )
         except (torch.cuda.OutOfMemoryError, RuntimeError) as err:
             logger.warning(f"SAM 2 refinement error ({err}); falling back to Hybrid U-Net.")
             if torch.cuda.is_available():
                 torch.cuda.empty_cache()
             return None
+
+    def batch_segment_sam2_rois_for_frame(
+        self,
+        frame_bgr: np.ndarray,
+        items: List[Tuple[Any, DetectionInstance]],
+    ) -> Dict[Any, Optional[np.ndarray]]:
+        """
+        Batch multiple bounding-box prompts belonging to the same `frame_bgr` into a single
+        SAM 2.1 predictor call so the Hiera image encoder runs once per frame while preserving
+        strict 1-to-1 observation-to-mask mapping. Falls back safely to per-box inference if
+        returned mask count mismatches.
+        """
+        if not items:
+            return {}
+        sam_model = self._get_sam2_model()
+        if sam_model is None:
+            return {k: None for k, _ in items}
+
+        frame_h, frame_w = frame_bgr.shape[:2]
+        roi_specs: List[Tuple[Any, DetectionInstance, int, int, int, int, np.ndarray]] = []
+        for obs_key, det in items:
+            rx1, ry1, rx2, ry2 = self.compute_padded_roi(det.bbox_xyxy, frame_w, frame_h)
+            bbox_support = self.build_bbox_support_envelope(
+                det.bbox_xyxy, rx1=rx1, ry1=ry1, roi_w=rx2 - rx1, roi_h=ry2 - ry1, margin_px=4
+            )
+            roi_specs.append((obs_key, det, rx1, ry1, rx2, ry2, bbox_support))
+
+        if len(roi_specs) == 1:
+            obs_key, det, rx1, ry1, rx2, ry2, bbox_support = roi_specs[0]
+            return {
+                obs_key: self._segment_with_sam2_roi(
+                    frame_bgr=frame_bgr,
+                    detection=det,
+                    rx1=rx1,
+                    ry1=ry1,
+                    rx2=rx2,
+                    ry2=ry2,
+                    bbox_support=bbox_support,
+                )
+            }
+
+        bboxes = [list(det.bbox_xyxy) for _, det, *_ in roi_specs]
+        try:
+            with gpu_execution_lock("sam2_batched_frame"):
+                sam_res_list = sam_model.predict(
+                    source=frame_bgr,
+                    bboxes=bboxes,
+                    verbose=False,
+                )
+                sam_res = sam_res_list[0] if sam_res_list and len(sam_res_list) > 0 else None
+                if (
+                    sam_res is not None
+                    and sam_res.masks is not None
+                    and len(sam_res.masks.data) == len(roi_specs)
+                ):
+                    masks_np = sam_res.masks.data.detach().cpu().numpy()
+                else:
+                    masks_np = None
+            if masks_np is not None:
+                out: Dict[Any, Optional[np.ndarray]] = {}
+                for idx, (obs_key, _det, rx1, ry1, rx2, ry2, bbox_support) in enumerate(roi_specs):
+                    out[obs_key] = self._postprocess_sam2_full_mask(
+                        sm_raw=masks_np[idx],
+                        frame_h=frame_h,
+                        frame_w=frame_w,
+                        rx1=rx1,
+                        ry1=ry1,
+                        rx2=rx2,
+                        ry2=ry2,
+                        bbox_support=bbox_support,
+                    )
+                return out
+            logger.warning(
+                f"Batched SAM 2 returned {0 if (sam_res is None or sam_res.masks is None) else len(sam_res.masks.data)} "
+                f"masks for {len(roi_specs)} prompts; falling back to single-box inference."
+            )
+        except (torch.cuda.OutOfMemoryError, RuntimeError) as err:
+            logger.warning(f"Batched SAM 2 inference failed ({err}); falling back to single-box inference.")
+            if torch.cuda.is_available():
+                torch.cuda.empty_cache()
+
+        return {
+            obs_key: self._segment_with_sam2_roi(
+                frame_bgr=frame_bgr,
+                detection=det,
+                rx1=rx1,
+                ry1=ry1,
+                rx2=rx2,
+                ry2=ry2,
+                bbox_support=bbox_support,
+            )
+            for obs_key, det, rx1, ry1, rx2, ry2, bbox_support in roi_specs
+        }
+
+    def _run_unet_on_roi(self, roi_rgb: np.ndarray) -> np.ndarray:
+        """Run ResNet34-UNet on an ROI crop with automatic CUDA OOM fallback to CPU."""
+        with gpu_execution_lock("unet_roi_segmentation"):
+            try:
+                _, unet_roi_mask = self.unet_pipeline.segment_array(
+                    roi_rgb, refinement=True, refinement_intensity=0.6
+                )
+                return unet_roi_mask
+            except (torch.cuda.OutOfMemoryError, RuntimeError) as err:
+                logger.warning(f"CUDA error in U-Net ROI segmentation ({err}); falling back to CPU.")
+                if torch.cuda.is_available():
+                    torch.cuda.empty_cache()
+                self.unet_pipeline.device = torch.device("cpu")
+                self.unet_pipeline.model = self.unet_pipeline.model.to(self.unet_pipeline.device)
+                _, unet_roi_mask = self.unet_pipeline.segment_array(
+                    roi_rgb, refinement=True, refinement_intensity=0.6
+                )
+                return unet_roi_mask
 
     @staticmethod
     def compute_binary_iou(mask_a: np.ndarray, mask_b: np.ndarray) -> float:
@@ -315,6 +453,29 @@ class HybridSegmentationService:
             support[by1:by2, bx1:bx2] = 1.0
         return np.clip(support, 0.0, 1.0)
 
+    @staticmethod
+    def build_bbox_fallback_mask(
+        bbox_xyxy: Tuple[float, float, float, float],
+        frame_h: int,
+        frame_w: int,
+    ) -> np.ndarray:
+        """
+        Build a clipped, bounding-box-only binary fallback mask of shape `(frame_h, frame_w)`.
+        Background pixels outside the clipped detection box remain strictly 0.
+        Used ONLY when a genuine instance segmentation mask is unavailable, and always
+        paired with `has_instance_mask=False` so downstream logic never treats it as a real mask.
+        """
+        h = max(1, int(frame_h))
+        w = max(1, int(frame_w))
+        mask = np.zeros((h, w), dtype=np.uint8)
+        x1 = max(0, min(w, int(np.floor(float(bbox_xyxy[0])))))
+        y1 = max(0, min(h, int(np.floor(float(bbox_xyxy[1])))))
+        x2 = max(0, min(w, int(np.ceil(float(bbox_xyxy[2])))))
+        y2 = max(0, min(h, int(np.ceil(float(bbox_xyxy[3])))))
+        if x2 > x1 and y2 > y1:
+            mask[y1:y2, x1:x2] = 1
+        return mask
+
     def extract_and_segment_observation(
         self,
         frame_bgr: np.ndarray,
@@ -322,9 +483,13 @@ class HybridSegmentationService:
         job_id: int,
         observation_id: int,
         output_base_dir: Optional[Path] = None,
+        precomputed_sam2_roi_mask: Optional[np.ndarray] = None,
+        sam2_precomputed: bool = False,
     ) -> HybridSegmentationOutput:
         """
         Execute the 9-step hybrid segmentation and RGBA extraction workflow for a selected observation.
+        Skips redundant ResNet34-UNet execution when valid YOLO11-seg and SAM 2.1-b masks already
+        satisfy `agreement_iou_threshold` (>= 0.55) and validity checks.
         """
         base_dir = output_base_dir or settings.storage_dir
         frames_dir = base_dir / "frames"
@@ -364,59 +529,68 @@ class HybridSegmentationService:
             has_real_yolo_mask = False
             yolo_roi_mask = np.ones((roi_h, roi_w), dtype=np.float32) * bbox_support
 
-        # 4. Run ResNet34-UNet on the ROI crop (with CUDA OOM fallback)
-        try:
-            _, unet_roi_mask = self.unet_pipeline.segment_array(
-                roi_rgb, refinement=True, refinement_intensity=0.6
-            )
-        except (torch.cuda.OutOfMemoryError, RuntimeError) as err:
-            logger.warning(f"CUDA error in U-Net ROI segmentation ({err}); falling back to CPU.")
-            if torch.cuda.is_available():
-                torch.cuda.empty_cache()
-            self.unet_pipeline.device = torch.device("cpu")
-            self.unet_pipeline.model = self.unet_pipeline.model.to(self.unet_pipeline.device)
-            _, unet_roi_mask = self.unet_pipeline.segment_array(
-                roi_rgb, refinement=True, refinement_intensity=0.6
-            )
-
-        # 5. Compute Mask Agreement IoU
-        agreement_iou = round(self.compute_binary_iou(yolo_roi_mask, unet_roi_mask), 4)
-
-        # 6. Evaluate mask validity & coverage
         yolo_val = self.evaluate_mask_validity(yolo_roi_mask)
-        unet_val = self.evaluate_mask_validity(unet_roi_mask)
+
+        # 4. Evaluate SAM 2.1-b mask first (reusing precomputed batched mask when provided)
+        if sam2_precomputed:
+            sam2_roi_mask = precomputed_sam2_roi_mask
+        else:
+            sam2_roi_mask = self._segment_with_sam2_roi(
+                frame_bgr=frame_bgr,
+                detection=detection,
+                rx1=rx1,
+                ry1=ry1,
+                rx2=rx2,
+                ry2=ry2,
+                bbox_support=bbox_support,
+            )
+        sam2_val = self.evaluate_mask_validity(sam2_roi_mask) if sam2_roi_mask is not None else None
+
+        # Fast path: when both real YOLO11-seg and SAM 2.1-b masks are valid and their cross-model
+        # agreement already satisfies `agreement_iou_threshold`, skip redundant ResNet34-UNet inference.
+        unet_roi_mask: Optional[np.ndarray] = None
+        unet_val: Optional[MaskValidityReport] = None
+        if (
+            has_real_yolo_mask
+            and yolo_val.is_valid
+            and sam2_roi_mask is not None
+            and sam2_val is not None
+            and sam2_val.is_valid
+        ):
+            sam2_ref_iou = self.compute_binary_iou(sam2_roi_mask, yolo_roi_mask)
+            if sam2_ref_iou >= self.agreement_iou_threshold:
+                agreement_iou = round(sam2_ref_iou, 4)
+                sam2_accepted = True
+            else:
+                unet_roi_mask = self._run_unet_on_roi(roi_rgb)
+                unet_val = self.evaluate_mask_validity(unet_roi_mask)
+                agreement_iou = round(self.compute_binary_iou(yolo_roi_mask, unet_roi_mask), 4)
+                sam2_accepted = sam2_ref_iou >= 0.45
+        else:
+            unet_roi_mask = self._run_unet_on_roi(roi_rgb)
+            unet_val = self.evaluate_mask_validity(unet_roi_mask)
+            agreement_iou = round(self.compute_binary_iou(yolo_roi_mask, unet_roi_mask), 4)
+            sam2_ref_iou = (
+                self.compute_binary_iou(
+                    sam2_roi_mask,
+                    yolo_roi_mask if has_real_yolo_mask else unet_roi_mask,
+                )
+                if sam2_roi_mask is not None
+                else 0.0
+            )
+            sam2_accepted = (
+                sam2_roi_mask is not None
+                and sam2_val is not None
+                and sam2_val.is_valid
+                and (
+                    (has_real_yolo_mask and sam2_ref_iou >= 0.45)
+                    or (not has_real_yolo_mask and (not unet_val.is_valid or sam2_ref_iou >= 0.35))
+                )
+            )
 
         # 7. Apply Explicitly Documented Mask Selection & Review Routing Rule
         needs_review = False
         review_reason: Optional[str] = None
-
-        sam2_roi_mask = self._segment_with_sam2_roi(
-            frame_bgr=frame_bgr,
-            detection=detection,
-            rx1=rx1,
-            ry1=ry1,
-            rx2=rx2,
-            ry2=ry2,
-            bbox_support=bbox_support,
-        )
-        sam2_val = self.evaluate_mask_validity(sam2_roi_mask) if sam2_roi_mask is not None else None
-        sam2_ref_iou = (
-            self.compute_binary_iou(
-                sam2_roi_mask,
-                yolo_roi_mask if has_real_yolo_mask else unet_roi_mask,
-            )
-            if sam2_roi_mask is not None
-            else 0.0
-        )
-        sam2_accepted = (
-            sam2_roi_mask is not None
-            and sam2_val is not None
-            and sam2_val.is_valid
-            and (
-                (has_real_yolo_mask and sam2_ref_iou >= 0.45)
-                or (not has_real_yolo_mask and (not unet_val.is_valid or sam2_ref_iou >= 0.35))
-            )
-        )
 
         # V3 Arbitration: compare explicit boundary alignment + solidity - border leakage
         # between valid SAM 2.1-b and valid YOLO11-seg masks so border-truncated objects
@@ -478,7 +652,11 @@ class HybridSegmentationService:
             )
             segmentation_model_used = "hybrid_guided_unet"
             selected_val = self.evaluate_mask_validity(final_soft_mask)
-        elif yolo_val.is_valid and (not unet_val.is_valid or agreement_iou < self.agreement_iou_threshold):
+        elif (
+            has_real_yolo_mask
+            and yolo_val.is_valid
+            and (not unet_val.is_valid or agreement_iou < self.agreement_iou_threshold)
+        ):
             # Disagreement or U-Net background bleed: do NOT average masks; flag for review
             needs_review = True
             reasons = []
@@ -499,23 +677,48 @@ class HybridSegmentationService:
             selected_val = yolo_val
         elif unet_val.is_valid:
             needs_review = True
-            review_reason = (
-                f"YOLO instance mask invalid (coverage={yolo_val.coverage_ratio:.2f}); "
-                f"using ResNet34-UNet mask (agreement IoU={agreement_iou:.3f})"
-            )
+            if not has_real_yolo_mask:
+                review_reason = (
+                    f"Real instance mask unavailable (bbox fallback); "
+                    f"using ResNet34-UNet mask (bbox agreement IoU={agreement_iou:.3f})"
+                )
+            else:
+                review_reason = (
+                    f"YOLO instance mask invalid (coverage={yolo_val.coverage_ratio:.2f}); "
+                    f"using ResNet34-UNet mask (agreement IoU={agreement_iou:.3f})"
+                )
             final_soft_mask = unet_roi_mask * bbox_support
             segmentation_model_used = "resnet34_unet"
             selected_val = unet_val
         else:
             needs_review = True
-            review_reason = (
-                f"Both segmentation masks failed validity checks "
-                f"(agreement IoU={agreement_iou:.3f}, yolo_cov={yolo_val.coverage_ratio:.2f}, "
-                f"unet_cov={unet_val.coverage_ratio:.2f})"
-            )
-            final_soft_mask = np.clip(yolo_roi_mask, 0.0, 1.0)
-            segmentation_model_used = "fallback_yolo_raw"
+            if not has_real_yolo_mask:
+                review_reason = (
+                    f"Real instance mask unavailable and neural refinement failed validity checks "
+                    f"(agreement IoU={agreement_iou:.3f}, unet_cov={unet_val.coverage_ratio:.2f}); "
+                    f"using clipped bounding-box fallback"
+                )
+                final_soft_mask = np.clip(yolo_roi_mask * bbox_support, 0.0, 1.0)
+                segmentation_model_used = "fallback_bbox_estimated"
+            else:
+                review_reason = (
+                    f"Both segmentation masks failed validity checks "
+                    f"(agreement IoU={agreement_iou:.3f}, yolo_cov={yolo_val.coverage_ratio:.2f}, "
+                    f"unet_cov={unet_val.coverage_ratio:.2f})"
+                )
+                final_soft_mask = np.clip(yolo_roi_mask, 0.0, 1.0)
+                segmentation_model_used = "fallback_yolo_raw"
             selected_val = yolo_val
+
+        mask_source = (
+            "estimated_bbox_fallback"
+            if segmentation_model_used == "fallback_bbox_estimated"
+            else (
+                "estimated_bbox_prior_neural_refined"
+                if not has_real_yolo_mask
+                else "real_instance_mask"
+            )
+        )
 
         selected_val = self.evaluate_mask_validity(final_soft_mask)
 
@@ -547,6 +750,7 @@ class HybridSegmentationService:
             rgba_file_size_bytes=len(rgba_bytes),
             border_leakage_ratio=selected_val.border_leakage_ratio,
             largest_component_ratio=selected_val.largest_component_ratio,
+            mask_source=mask_source,
         )
 
     def retry_roi_segmentation(
@@ -561,25 +765,26 @@ class HybridSegmentationService:
         Includes CPU fallback on CUDA runtime/OOM errors and guards against replacing
         prior evidence with an empty/degenerate mask.
         """
-        try:
-            _, unet_mask = self.unet_pipeline.segment_array(
-                crop_rgb,
-                custom_size=target_size,
-                refinement=True,
-                refinement_intensity=0.70,
-            )
-        except (torch.cuda.OutOfMemoryError, RuntimeError) as err:
-            logger.warning(f"CUDA error in U-Net retry ({err}); falling back to CPU.")
-            if torch.cuda.is_available():
-                torch.cuda.empty_cache()
-            self.unet_pipeline.device = torch.device("cpu")
-            self.unet_pipeline.model = self.unet_pipeline.model.to(self.unet_pipeline.device)
-            _, unet_mask = self.unet_pipeline.segment_array(
-                crop_rgb,
-                custom_size=target_size,
-                refinement=True,
-                refinement_intensity=0.70,
-            )
+        with gpu_execution_lock("unet_retry_roi_segmentation"):
+            try:
+                _, unet_mask = self.unet_pipeline.segment_array(
+                    crop_rgb,
+                    custom_size=target_size,
+                    refinement=True,
+                    refinement_intensity=0.70,
+                )
+            except (torch.cuda.OutOfMemoryError, RuntimeError) as err:
+                logger.warning(f"CUDA error in U-Net retry ({err}); falling back to CPU.")
+                if torch.cuda.is_available():
+                    torch.cuda.empty_cache()
+                self.unet_pipeline.device = torch.device("cpu")
+                self.unet_pipeline.model = self.unet_pipeline.model.to(self.unet_pipeline.device)
+                _, unet_mask = self.unet_pipeline.segment_array(
+                    crop_rgb,
+                    custom_size=target_size,
+                    refinement=True,
+                    refinement_intensity=0.70,
+                )
 
         recomputed_iou: Optional[float] = None
         prior_mask_arr: Optional[np.ndarray] = None

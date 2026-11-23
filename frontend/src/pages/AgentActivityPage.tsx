@@ -2,13 +2,17 @@ import React, { useMemo, useState } from 'react';
 import { Link, useSearchParams } from 'react-router-dom';
 import { useQuery } from '@tanstack/react-query';
 import {
+  AlertTriangle,
   ArrowRight,
   Bot,
   CheckCircle2,
   ChevronDown,
   ChevronUp,
+  Cpu,
   GitBranch,
+  ShieldCheck,
   Table2,
+  Wrench,
   XCircle,
 } from 'lucide-react';
 import { apiClient } from '../api/client';
@@ -38,6 +42,18 @@ export const AgentActivityPage: React.FC = () => {
   const [viewMode, setViewMode] = useState<'timeline' | 'table'>('timeline');
   const [expandedId, setExpandedId] = useState<number | null>(null);
 
+  const statusQuery = useQuery({
+    queryKey: ['agent-status'],
+    queryFn: async () => {
+      try {
+        return await apiClient.getAgentStatus();
+      } catch {
+        return null;
+      }
+    },
+    staleTime: 15000,
+  });
+
   const logsQuery = useQuery({
     queryKey: ['agent-logs', { jobIdFilter, stateFilter }],
     queryFn: () =>
@@ -50,6 +66,7 @@ export const AgentActivityPage: React.FC = () => {
   });
 
   const logs = logsQuery.data ?? [];
+  const agentStatus = statusQuery.data;
 
   const groupedByProduct = useMemo(() => {
     const map = new Map<string, AgentExecutionLog[]>();
@@ -65,12 +82,16 @@ export const AgentActivityPage: React.FC = () => {
     }));
   }, [logs]);
 
+  const activeModeLabel = agentStatus?.agent_mode || 'policy';
+  const activeProviderLabel = agentStatus?.provider || 'deterministic_policy';
+  const activeModelLabel = agentStatus?.model_name || 'deterministic-policy-fsm-v4';
+
   return (
     <div className="space-y-6">
       <PageHeader
         title="Agent Decision Explorer"
-        badge="Policy-Driven FSM"
-        subtitle="Inspect persisted finite-state transitions, tool retries, supporting quality/OCR evidence, and terminal accept or escalation rationales from agent_execution_logs (deterministic policy logic, non-LLM)."
+        badge={activeModeLabel === 'policy' ? 'Policy-Driven FSM' : `Tool-Calling Agent (${activeModeLabel})`}
+        subtitle="Inspect persisted finite-state transitions, schema-validated tool executions, supporting quality/OCR evidence references, provider fallback events, and terminal accept or escalation rationales from agent_execution_logs."
         actions={
           <div className="flex flex-wrap items-center gap-2">
             <input
@@ -117,6 +138,60 @@ export const AgentActivityPage: React.FC = () => {
           </div>
         }
       />
+
+      <div className="glass-panel rounded-xl p-4 grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3 text-xs">
+        <div className="rounded-lg border border-slate-800 bg-[#070B14]/80 p-3 space-y-1">
+          <div className="flex items-center gap-1.5 text-slate-400">
+            <Bot className="w-3.5 h-3.5 text-violet-400" />
+            <span>Active Agent Mode</span>
+          </div>
+          <div className="font-mono text-sm font-semibold text-white">
+            Mode: {activeModeLabel}
+          </div>
+          <div className="text-[11px] text-slate-400">
+            Fallback: {agentStatus?.fallback_mode || 'policy'} (auto-recovery enabled)
+          </div>
+        </div>
+
+        <div className="rounded-lg border border-slate-800 bg-[#070B14]/80 p-3 space-y-1">
+          <div className="flex items-center gap-1.5 text-slate-400">
+            <Cpu className="w-3.5 h-3.5 text-sky-400" />
+            <span>Provider &amp; Model</span>
+          </div>
+          <div className="font-mono text-sm font-semibold text-sky-300 truncate">
+            {activeProviderLabel} · {activeModelLabel}
+          </div>
+          <div className="text-[11px] text-slate-400">
+            Timeout: {agentStatus?.provider_timeout_sec ?? 6.0}s · Max Steps: {agentStatus?.max_steps_per_product ?? 6}
+          </div>
+        </div>
+
+        <div className="rounded-lg border border-slate-800 bg-[#070B14]/80 p-3 space-y-1">
+          <div className="flex items-center gap-1.5 text-slate-400">
+            <Wrench className="w-3.5 h-3.5 text-emerald-400" />
+            <span>Schema-Validated Tools</span>
+          </div>
+          <div className="font-mono text-sm font-semibold text-emerald-300">
+            {agentStatus?.tools?.length ?? 8} Registered Tools
+          </div>
+          <div className="text-[11px] text-slate-400 truncate">
+            Max tool calls/product: {agentStatus?.max_tool_calls_per_product ?? 6}
+          </div>
+        </div>
+
+        <div className="rounded-lg border border-slate-800 bg-[#070B14]/80 p-3 space-y-1">
+          <div className="flex items-center gap-1.5 text-slate-400">
+            <ShieldCheck className="w-3.5 h-3.5 text-amber-400" />
+            <span>Evidence &amp; Safety Guards</span>
+          </div>
+          <div className="font-mono text-sm font-semibold text-amber-300">
+            Zero-Hallucination Gate
+          </div>
+          <div className="text-[11px] text-slate-400">
+            OCR token grounding · GS1 check · Adversarial OCR block
+          </div>
+        </div>
+      </div>
 
       {logsQuery.isError && (
         <ErrorBanner
@@ -165,6 +240,29 @@ export const AgentActivityPage: React.FC = () => {
                 <ol className="relative border-l border-slate-700/80 ml-2 space-y-4 pl-5">
                   {entries.map((log) => {
                     const isOpen = expandedId === log.id;
+                    const snap = (log.evidence_snapshot_json || {}) as Record<string, unknown>;
+                    const providerUsed = typeof snap.provider_used === 'string' ? snap.provider_used : null;
+                    const modelName = typeof snap.model_name === 'string' ? snap.model_name : null;
+                    const fallbackTriggered =
+                      Boolean(snap.fallback_triggered) || log.selected_action === 'fallback_to_policy';
+                    const decisionConf =
+                      typeof snap.decision_confidence === 'number'
+                        ? snap.decision_confidence
+                        : typeof snap.identity_confidence === 'number'
+                        ? snap.identity_confidence
+                        : null;
+                    const merchClass =
+                      typeof snap.merchandise_classification === 'string'
+                        ? snap.merchandise_classification
+                        : null;
+                    const advDetected = Boolean(snap.adversarial_ocr_detected);
+                    const evRefs = (snap.evidence_references || {}) as {
+                      observation_ids?: number[];
+                      ocr_tokens?: string[];
+                    };
+                    const obsIds = Array.isArray(evRefs.observation_ids) ? evRefs.observation_ids : [];
+                    const ocrTokens = Array.isArray(evRefs.ocr_tokens) ? evRefs.ocr_tokens : [];
+
                     return (
                       <li key={log.id} className="relative">
                         <span
@@ -193,9 +291,30 @@ export const AgentActivityPage: React.FC = () => {
                                 {log.selected_action}
                               </span>
                               <span className="text-slate-400">({log.tool_name})</span>
+                              {providerUsed && (
+                                <span className="px-2 py-0.5 rounded bg-slate-800/90 text-sky-300 border border-sky-500/25 text-[11px]">
+                                  {providerUsed}{modelName ? ` · ${modelName}` : ''}
+                                </span>
+                              )}
+                              {fallbackTriggered && (
+                                <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-amber-500/15 text-amber-300 border border-amber-500/35 text-[11px]">
+                                  <AlertTriangle className="w-3 h-3" /> Fallback → Policy
+                                </span>
+                              )}
+                              {advDetected && (
+                                <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-rose-500/15 text-rose-300 border border-rose-500/35 text-[11px]">
+                                  <AlertTriangle className="w-3 h-3" /> Adversarial OCR Blocked
+                                </span>
+                              )}
                             </div>
 
                             <div className="flex items-center gap-3 font-mono text-[11px] text-slate-400">
+                              {decisionConf !== null && (
+                                <span className="text-sky-300">conf {(decisionConf * 100).toFixed(0)}%</span>
+                              )}
+                              {merchClass && (
+                                <span className="text-slate-300">{merchClass}</span>
+                              )}
                               <span>retry {log.retry_number}</span>
                               <span>{log.duration_ms.toFixed(1)}ms</span>
                               {log.succeeded ? (
@@ -211,6 +330,21 @@ export const AgentActivityPage: React.FC = () => {
                           </div>
 
                           <p className="text-slate-300 leading-relaxed">{log.decision_reason}</p>
+
+                          {(obsIds.length > 0 || ocrTokens.length > 0) && (
+                            <div className="flex flex-wrap items-center gap-2 pt-1 font-mono text-[11px] text-slate-400">
+                              {obsIds.length > 0 && (
+                                <span className="px-2 py-0.5 rounded bg-slate-900 border border-slate-800 text-slate-300">
+                                  Evidence Obs: #{obsIds.join(', #')}
+                                </span>
+                              )}
+                              {ocrTokens.length > 0 && (
+                                <span className="px-2 py-0.5 rounded bg-slate-900 border border-slate-800 text-emerald-300">
+                                  OCR Evidence: {ocrTokens.slice(0, 6).join(' | ')}
+                                </span>
+                              )}
+                            </div>
+                          )}
 
                           <button
                             type="button"

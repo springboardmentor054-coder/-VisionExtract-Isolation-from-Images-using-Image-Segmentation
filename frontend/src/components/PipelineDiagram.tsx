@@ -26,18 +26,18 @@ const PIPELINE_STAGES: PipelineStageSpec[] = [
     id: 'upload',
     title: 'Upload & Validate',
     shortDesc: 'MP4/MOV/AVI/MKV',
-    modelOrEngine: 'VideoProcessingService + Security',
+    modelOrEngine: 'VideoProcessingService + BoundedFrameCache',
     detail:
-      'Streams video chunks (up to 500 MB), verifies binary container magic bytes, validates OpenCV decode integrity, computes SHA-256 hash to prevent duplicates, and queues a PersistentVideoWorker job.',
+      'Streams video chunks (up to 500 MB), verifies binary container magic bytes, validates OpenCV decode integrity, retains sampled frames in a bounded cache, and computes SHA-256 hashes.',
     icon: Film,
   },
   {
     id: 'detection',
     title: 'Detection',
-    shortDesc: 'YOLOv8',
-    modelOrEngine: 'YOLOv8n-seg / SKU-110K Fine-tuned',
+    shortDesc: 'YOLO11 + YOLOE',
+    modelOrEngine: 'YOLO11s-seg + Open-Vocab YOLOE Fallback',
     detail:
-      'Runs YOLO object detection across sampled video frames with confidence filtering and configurable retail-shelf vs. COCO vocabulary modes.',
+      'Runs YOLO11 instance segmentation across sampled video frames with confidence filtering and open-vocabulary YOLOE recovery for non-COCO retail items.',
     icon: Sparkles,
   },
   {
@@ -46,43 +46,43 @@ const PIPELINE_STAGES: PipelineStageSpec[] = [
     shortDesc: 'ByteTrack IDs',
     modelOrEngine: 'Ultralytics ByteTrack',
     detail:
-      'Associates detections across frames using high- and low-confidence box association to maintain continuous track IDs and frame-quality metrics.',
+      'Associates detections across frames using Kalman motion prediction to maintain continuous track IDs, co-occurrence graphs, and frame-quality metrics.',
     icon: Layers,
   },
   {
     id: 'segmentation',
     title: 'Segmentation',
-    shortDesc: 'Hybrid U-Net',
-    modelOrEngine: 'ResNet34-UNet (Val IoU 0.6299) + YOLOv8-seg',
+    shortDesc: 'SAM 2.1 + U-Net',
+    modelOrEngine: 'SAM 2.1-b Batched + ResNet34-UNet Fallback',
     detail:
-      'Cross-checks ResNet34-UNet saliency with YOLO instance support, refines foreground boundaries via OpenCV Guided Filter, and flags IoU disagreement (< 0.55) instead of blindly blending masks.',
+      'Batches same-frame ROIs through SAM 2.1-b, arbitrates mask quality against YOLO11-seg, skips redundant U-Net passes when masks agree, and flags low-IoU disagreements.',
     icon: Scissors,
   },
   {
     id: 'ocr',
     title: 'OCR & Color',
-    shortDesc: 'EasyOCR + LAB',
+    shortDesc: 'EasyOCR + GS1',
     modelOrEngine: 'ProductUnderstandingEngine',
     detail:
-      'Enhances packaging crops via LAB-space CLAHE + 2x upscaling, runs EasyOCR and QR decoding, and extracts grounded brand/quantity/color attributes (explicitly preserving "unknown" when unreadable).',
+      'Applies adaptive CLAHE preprocessing, 0°/180° multi-orientation EasyOCR, and 1D EAN/UPC GS1 Modulo-10 barcode verification while rejecting incomplete OCR fragments.',
     icon: ScanText,
   },
   {
     id: 'identity',
     title: 'Identity Match',
-    shortDesc: '512-D ResNet34',
+    shortDesc: '512-D + Cannot-Link',
     modelOrEngine: 'ProductIdentityEngine',
     detail:
-      'Computes L2-normalized 512-D embeddings, 24-bin LAB color histograms, and spatio-temporal velocity vetoes to merge fragmented tracks or escalate ambiguous duplicate candidates.',
+      'Computes foreground-masked 512-D embeddings, LAB color histograms, and spatial-temporal cannot-link constraints to prevent false merges of simultaneous objects.',
     icon: Fingerprint,
   },
   {
     id: 'agent',
     title: 'Agent Decisions',
-    shortDesc: 'Bounded FSM',
+    shortDesc: 'Policy + Ollama',
     modelOrEngine: 'ProductExtractionAgent',
     detail:
-      'Inspects evidence snapshots and selects bounded corrective actions (select_alternative_frame, retry_segmentation at 384px, rerun_ocr, flag_conflicts) before accepting or escalating.',
+      'Executes 8 schema-validated tools via deterministic Policy FSM or pluggable local Ollama LLM with adversarial OCR prompt-injection blocking and automatic fallback.',
     icon: Bot,
   },
   {
@@ -110,18 +110,21 @@ export const PipelineDiagram: React.FC = () => {
   const activeStage = PIPELINE_STAGES.find((s) => s.id === activeId) || PIPELINE_STAGES[0];
 
   return (
-    <section className="glass-panel rounded-xl p-5 space-y-4" aria-label="System processing pipeline">
+    <section
+      className="obsidian-panel rounded-lg p-5 space-y-4"
+      aria-label="System processing pipeline"
+    >
       <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
         <div>
-          <h2 className="text-sm font-semibold text-white">
+          <h2 className="font-display text-sm font-semibold text-white">
             VisionExtract Autonomous Processing Architecture
           </h2>
-          <p className="text-xs text-slate-400">
-            Interactive reference blueprint — click any stage to inspect models, safeguards, and outputs. (Live per-job progress is tracked separately on active jobs.)
+          <p className="text-xs text-[#71717A]">
+            Interactive reference blueprint — click any stage to inspect models, safeguards, and outputs.
           </p>
         </div>
-        <span className="inline-flex items-center gap-1.5 text-[11px] font-medium px-2.5 py-1 rounded-full bg-violet-500/15 text-violet-300 border border-violet-500/30 self-start">
-          <Info className="w-3 h-3" /> Architecture Overview
+        <span className="inline-flex items-center gap-1.5 font-mono text-[10px] uppercase tracking-wider px-2.5 py-1 rounded-sm bg-[#D4FF00]/10 text-[#D4FF00] border border-[#D4FF00]/30 self-start">
+          <Info className="w-3 h-3" /> V4 Pipeline Blueprint
         </span>
       </div>
 
@@ -135,32 +138,36 @@ export const PipelineDiagram: React.FC = () => {
               type="button"
               onClick={() => setActiveId(stage.id)}
               aria-pressed={isSelected}
-              className={`relative text-left rounded-lg p-3 border transition-all ${
+              className={`relative text-left rounded-md p-3 border transition-all ${
                 isSelected
-                  ? 'border-blue-400 bg-blue-500/15 shadow-lg shadow-blue-500/10'
-                  : 'border-slate-800 bg-[#070B14]/80 hover:border-slate-600'
+                  ? 'border-[#D4FF00] bg-[#18181D]'
+                  : 'border-[#222228] bg-[#0C0C0F] hover:border-[#3A3A46]'
               }`}
             >
               <div className="flex items-center justify-between mb-1.5">
-                <Icon className={`w-4 h-4 ${isSelected ? 'text-blue-300' : 'text-slate-400'}`} />
-                <span className="font-mono text-[10px] text-slate-500">0{idx + 1}</span>
+                <Icon className={`w-4 h-4 ${isSelected ? 'text-[#D4FF00]' : 'text-[#71717A]'}`} />
+                <span className="font-mono text-[10px] text-[#71717A]">0{idx + 1}</span>
               </div>
               <div className="text-xs font-semibold text-white leading-tight">{stage.title}</div>
-              <div className="text-[10px] text-slate-400 mt-0.5 truncate">{stage.shortDesc}</div>
+              <div className="font-mono text-[10px] text-[#71717A] mt-0.5 truncate">
+                {stage.shortDesc}
+              </div>
             </button>
           );
         })}
       </div>
 
-      <div className="rounded-lg border border-slate-800 bg-[#070B14]/90 p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+      <div className="rounded-md border border-[#222228] bg-[#0C0C0F] p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
         <div className="space-y-1">
           <div className="flex flex-wrap items-center gap-2">
-            <span className="text-sm font-semibold text-white">{activeStage.title}</span>
-            <span className="text-[11px] font-mono px-2 py-0.5 rounded bg-slate-800 text-blue-300 border border-slate-700">
+            <span className="font-display text-sm font-semibold text-white">
+              {activeStage.title}
+            </span>
+            <span className="font-mono text-[11px] px-2 py-0.5 rounded-sm bg-[#18181D] text-[#D4FF00] border border-[#2A2A32]">
               {activeStage.modelOrEngine}
             </span>
           </div>
-          <p className="text-xs text-slate-300 leading-relaxed">{activeStage.detail}</p>
+          <p className="text-xs text-[#A1A1AA] leading-relaxed">{activeStage.detail}</p>
         </div>
       </div>
     </section>

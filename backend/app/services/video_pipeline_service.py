@@ -20,9 +20,10 @@ from datetime import datetime, timezone
 import logging
 from pathlib import Path
 import time
-from typing import Dict, List, Optional, Set, Tuple, Union
+from typing import Callable, Dict, List, Optional, Set, Tuple, Union
 
 import numpy as np
+from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from backend.app.config import settings
@@ -42,11 +43,13 @@ from backend.app.services.frame_quality_service import (
     FrameQualityEngine,
     ObservationQualityMetrics,
 )
+from backend.app.services.gpu_coordinator import gpu_execution_lock
 from backend.app.services.hybrid_segmentation_service import (
     HybridSegmentationOutput,
     HybridSegmentationService,
 )
 from backend.app.services.video_service import (
+    BoundedFrameCache,
     VideoMetadata,
     VideoProcessingService,
 )
@@ -57,6 +60,52 @@ from backend.app.services.yolo_service import (
 )
 
 logger = logging.getLogger(__name__)
+
+
+class JobCancelledError(RuntimeError):
+    """Raised when a running video job is cancelled cleanly at a safe checkpoint."""
+
+
+def update_job_progress_monotonic(
+    db: Session,
+    job: VideoJob,
+    target_percent: float,
+    stage: Optional[str] = None,
+    commit: bool = True,
+) -> float:
+    """
+    Update `job.progress_percent` monotonically so progress never moves backward
+    or exceeds 100.0%.
+    """
+    clamped_target = float(np.clip(target_percent, 0.0, 100.0))
+    current = float(job.progress_percent or 0.0)
+    new_val = round(min(100.0, max(current, clamped_target)), 2)
+    job.progress_percent = new_val
+    if stage is not None:
+        job.current_stage = stage
+    if commit:
+        db.commit()
+    return new_val
+
+
+def check_job_cancelled(
+    db: Session,
+    job_id: int,
+    cancel_check: Optional[Callable[[], bool]] = None,
+) -> bool:
+    """
+    Lightweight cancellation check executed between frame/observation operations
+    (never mid-GPU kernel) without expiring attached SQLAlchemy ORM instances.
+    """
+    if cancel_check is not None and cancel_check():
+        return True
+    row = db.execute(
+        select(VideoJob.status, VideoJob.current_stage).where(VideoJob.id == job_id)
+    ).first()
+    if row is None:
+        return True
+    status_val, stage_val = row[0], row[1]
+    return status_val == JobStatus.CANCELLED or stage_val == "CANCELLING"
 
 
 @dataclass
@@ -103,6 +152,8 @@ class VideoExtractionPipelineService:
         self.yolo_service = yolo_service or YOLOSegmentationService()
         self.quality_engine = quality_engine or FrameQualityEngine()
         self.segmentation_service = segmentation_service or HybridSegmentationService()
+        self.last_frame_cache: Optional[BoundedFrameCache] = None
+        self.last_frame_cache_job_id: Optional[int] = None
 
     def process_video(
         self,
@@ -122,6 +173,8 @@ class VideoExtractionPipelineService:
         finalize_job_status: bool = True,
         catalog_mode: Optional[Union[str, CatalogMode]] = None,
         uniform_coverage: bool = False,
+        frame_cache: Optional[BoundedFrameCache] = None,
+        cancel_check: Optional[Callable[[], bool]] = None,
     ) -> VideoPipelineRunSummary:
         """
         Execute the complete Phase 2 pipeline on a video file and persist all records.
@@ -229,6 +282,7 @@ class VideoExtractionPipelineService:
             db.commit()
             db.refresh(job)
 
+        persisted_job_id: int = int(job.id)
         try:
             self.yolo_service.reset_tracker_state()
 
@@ -241,12 +295,43 @@ class VideoExtractionPipelineService:
             effective_mode = normalize_catalog_mode(catalog_mode) if catalog_mode is not None else None
             parse_only_candidates = False if effective_mode is not None else only_product_candidates
 
+            active_cache = (
+                frame_cache
+                if frame_cache is not None
+                else BoundedFrameCache(max_memory_mb=settings.frame_cache_max_mb)
+            )
+            self.last_frame_cache = active_cache
+            self.last_frame_cache_job_id = job.id
+
+            expected_samples = (
+                int(max_sampled_frames)
+                if (max_sampled_frames is not None and max_sampled_frames > 0)
+                else max(
+                    1,
+                    int(
+                        round(
+                            meta.total_frames
+                            / max(
+                                1,
+                                int(sample_every_n_frames)
+                                if sample_every_n_frames
+                                else int(round(meta.fps / float(target_fps or 5.0))),
+                            )
+                        )
+                    ),
+                )
+            )
+            stage1_base_pct = float(job.progress_percent or (15.0 if existing_job_id is not None else 5.0))
+            stage1_end_pct = 48.0
+
             frame_stream = self.video_service.iter_sampled_frames(
                 file_path=meta.file_path,
                 sample_every_n_frames=sample_every_n_frames,
                 target_fps=target_fps,
                 max_sampled_frames=max_sampled_frames,
                 uniform_coverage=uniform_coverage,
+                frame_cache=active_cache,
+                metadata=meta,
             )
 
             # Pass 1: Stream frames, run YOLO + tracker, and compute quality metrics immediately.
@@ -263,31 +348,34 @@ class VideoExtractionPipelineService:
             ov_track_detections: Dict[int, List[DetectionInstance]] = {}
             ov_track_qualities: Dict[int, List[ObservationQualityMetrics]] = {}
             for sample_idx, sample in enumerate(frame_stream):
+                if check_job_cancelled(db, job.id, cancel_check):
+                    raise JobCancelledError(f"VideoJob {job.id} cancelled during frame tracking.")
                 frame_bgr = sample.frame_bgr
                 h_orig, w_orig = frame_bgr.shape[:2]
 
-                if use_sparse_predict:
-                    results = self.yolo_service.model.predict(
-                        source=frame_bgr,
-                        conf=conf_threshold,
-                        iou=iou_threshold,
-                        agnostic_nms=True,
-                        device=target_device,
-                        verbose=False,
-                        retina_masks=True,
-                    )
-                else:
-                    results = self.yolo_service.model.track(
-                        source=frame_bgr,
-                        persist=True,
-                        tracker=self.yolo_service.tracker_config,
-                        conf=conf_threshold,
-                        iou=iou_threshold,
-                        agnostic_nms=True,
-                        device=target_device,
-                        verbose=False,
-                        retina_masks=True,
-                    )
+                with gpu_execution_lock("yolo_frame_inference"):
+                    if use_sparse_predict:
+                        results = self.yolo_service.model.predict(
+                            source=frame_bgr,
+                            conf=conf_threshold,
+                            iou=iou_threshold,
+                            agnostic_nms=True,
+                            device=target_device,
+                            verbose=False,
+                            retina_masks=True,
+                        )
+                    else:
+                        results = self.yolo_service.model.track(
+                            source=frame_bgr,
+                            persist=True,
+                            tracker=self.yolo_service.tracker_config,
+                            conf=conf_threshold,
+                            iou=iou_threshold,
+                            agnostic_nms=True,
+                            device=target_device,
+                            verbose=False,
+                            retina_masks=True,
+                        )
                 res = results[0] if results and len(results) > 0 else None
                 detections = self.yolo_service._parse_ultralytics_result(
                     res=res,
@@ -322,12 +410,13 @@ class VideoExtractionPipelineService:
                     and not use_sparse_predict
                     and (sample_idx % 2 == 0)
                 ):
-                    ov_dets = self.yolo_service.detect_openvocab_fallback(
-                        frame_bgr=frame_bgr,
-                        existing_detections=detections,
-                        frame_index=sample.frame_index,
-                        timestamp_sec=sample.timestamp_sec,
-                    )
+                    with gpu_execution_lock("yoloe_openvocab_fallback"):
+                        ov_dets = self.yolo_service.detect_openvocab_fallback(
+                            frame_bgr=frame_bgr,
+                            existing_detections=detections,
+                            frame_index=sample.frame_index,
+                            timestamp_sec=sample.timestamp_sec,
+                        )
                     for ov_det in ov_dets:
                         if effective_mode is not None:
                             elig_ov = classify_coco_eligibility(ov_det.class_name, effective_mode)
@@ -356,6 +445,16 @@ class VideoExtractionPipelineService:
 
                 frames_processed += 1
                 total_detections += len(detections)
+                frac = min(1.0, float(frames_processed) / float(max(1, expected_samples)))
+                target_pct = stage1_base_pct + frac * max(0.0, stage1_end_pct - stage1_base_pct)
+                update_job_progress_monotonic(
+                    db,
+                    job,
+                    target_pct,
+                    commit=(frames_processed % 4 == 0),
+                )
+                if check_job_cancelled(db, job.id, cancel_check):
+                    raise JobCancelledError(f"VideoJob {job.id} cancelled during frame tracking.")
 
             # Accept only multi-frame confirmed (>= 2 probe hits) open-vocab tracks
             for ov_tid, ov_det_list in ov_track_detections.items():
@@ -385,12 +484,14 @@ class VideoExtractionPipelineService:
                     track_qualities[ctx_tid] = [q for _, q in ctx_pairs]
 
             # 6. Select representative observations for each catalog-eligible track
-            job.current_stage = "SELECTING_REPRESENTATIVE_FRAMES"
+            if check_job_cancelled(db, job.id, cancel_check):
+                raise JobCancelledError(f"VideoJob {job.id} cancelled before representative selection.")
             job.sampled_frames = frames_processed
             job.detections_count = total_detections
             job.tracks_count = len(track_detections)
-            job.progress_percent = 50.0
-            db.commit()
+            update_job_progress_monotonic(
+                db, job, 50.0, stage="SELECTING_REPRESENTATIVE_FRAMES", commit=True
+            )
 
             # Map: (track_id, obs_idx_in_track) -> ProductObservation DB entity
             db_observations: Dict[Tuple[int, int], ProductObservation] = {}
@@ -521,29 +622,60 @@ class VideoExtractionPipelineService:
             for obs_row in db_observations.values():
                 db.refresh(obs_row)
 
-            # 7. Retrieve ONLY the frames needed for representative observations and run Hybrid Segmentation
-            job.current_stage = "HYBRID_SEGMENTATION_AND_RGBA_EXTRACTION"
-            job.progress_percent = 70.0
-            db.commit()
+            # 7. Retrieve ONLY the frames needed for representative observations (from BoundedFrameCache
+            #    with safe disk fallback) and run Hybrid Segmentation with same-frame batched SAM 2.1
+            if check_job_cancelled(db, job.id, cancel_check):
+                raise JobCancelledError(f"VideoJob {job.id} cancelled before segmentation.")
+            seg_start_pct = 52.0
+            seg_end_pct = 95.0 if finalize_job_status else 65.0
+            update_job_progress_monotonic(
+                db,
+                job,
+                seg_start_pct,
+                stage="HYBRID_SEGMENTATION_AND_RGBA_EXTRACTION",
+                commit=True,
+            )
 
-            selected_frames_map: Dict[int, np.ndarray] = {}
-            if needed_frame_indices:
-                for sample in self.video_service.iter_sampled_frames(
-                    file_path=meta.file_path,
-                    sample_every_n_frames=sample_every_n_frames,
-                    target_fps=target_fps,
-                    max_sampled_frames=max_sampled_frames,
-                    uniform_coverage=uniform_coverage,
-                ):
-                    if sample.frame_index in needed_frame_indices:
-                        selected_frames_map[sample.frame_index] = sample.frame_bgr
-                        if len(selected_frames_map) == len(needed_frame_indices):
-                            break
+            selected_frames_map: Dict[int, np.ndarray] = self.video_service.resolve_frames_by_indices(
+                file_path=meta.file_path,
+                frame_indices=needed_frame_indices,
+                frame_cache=active_cache,
+                sample_every_n_frames=sample_every_n_frames,
+                target_fps=target_fps,
+                max_sampled_frames=max_sampled_frames,
+                uniform_coverage=uniform_coverage,
+                metadata=meta,
+            )
+
+            sorted_rep_keys = sorted(representative_keys)
+            # Pre-batch SAM 2.1-b prompts for representative observations sharing the same video frame
+            precomputed_sam2_masks: Dict[Tuple[int, int], Optional[np.ndarray]] = {}
+            sam2_batched_keys: Set[Tuple[int, int]] = set()
+            if self.segmentation_service.enable_sam2 and sorted_rep_keys:
+                reps_by_frame: Dict[int, List[Tuple[Tuple[int, int], DetectionInstance]]] = {}
+                for rep_key in sorted_rep_keys:
+                    det_item = track_detections[rep_key[0]][rep_key[1]]
+                    if det_item.frame_index in selected_frames_map:
+                        reps_by_frame.setdefault(det_item.frame_index, []).append((rep_key, det_item))
+                for f_idx, frame_items in sorted(reps_by_frame.items()):
+                    if check_job_cancelled(db, job.id, cancel_check):
+                        raise JobCancelledError(f"VideoJob {job.id} cancelled during SAM 2 batching.")
+                    f_bgr = selected_frames_map[f_idx]
+                    frame_masks = self.segmentation_service.batch_segment_sam2_rois_for_frame(
+                        frame_bgr=f_bgr,
+                        items=frame_items,
+                    )
+                    for r_key, r_mask in frame_masks.items():
+                        precomputed_sam2_masks[r_key] = r_mask
+                        sam2_batched_keys.add(r_key)
 
             extracted_rgba_count = 0
             flagged_review_count = 0
+            total_reps = max(1, len(sorted_rep_keys))
 
-            for tid, idx in sorted(representative_keys):
+            for rep_idx, (tid, idx) in enumerate(sorted_rep_keys, start=1):
+                if check_job_cancelled(db, job.id, cancel_check):
+                    raise JobCancelledError(f"VideoJob {job.id} cancelled during ROI segmentation.")
                 det = track_detections[tid][idx]
                 qm = track_qualities[tid][idx]
                 obs_row = db_observations[(tid, idx)]
@@ -551,6 +683,7 @@ class VideoExtractionPipelineService:
                 if frame_bgr is None:
                     continue
 
+                rep_key = (tid, idx)
                 seg_out: HybridSegmentationOutput = (
                     self.segmentation_service.extract_and_segment_observation(
                         frame_bgr=frame_bgr,
@@ -558,6 +691,8 @@ class VideoExtractionPipelineService:
                         job_id=job.id,
                         observation_id=obs_row.id,
                         output_base_dir=output_base_dir,
+                        precomputed_sam2_roi_mask=precomputed_sam2_masks.get(rep_key),
+                        sam2_precomputed=(rep_key in sam2_batched_keys),
                     )
                 )
 
@@ -641,17 +776,26 @@ class VideoExtractionPipelineService:
                 ]
                 db.add_all(assets_to_add)
                 extracted_rgba_count += 1
+                rep_pct = seg_start_pct + (float(rep_idx) / float(total_reps)) * max(
+                    0.0, seg_end_pct - seg_start_pct
+                )
+                update_job_progress_monotonic(
+                    db,
+                    job,
+                    rep_pct,
+                    commit=(rep_idx % 4 == 0 or rep_idx == total_reps),
+                )
 
             elapsed_sec = round(time.perf_counter() - start_time, 4)
             job.processing_time_sec = elapsed_sec
             if finalize_job_status:
                 job.status = JobStatus.COMPLETED
-                job.current_stage = "COMPLETED"
-                job.progress_percent = 100.0
+                update_job_progress_monotonic(db, job, 100.0, stage="COMPLETED", commit=False)
                 job.completed_at = datetime.now(timezone.utc)
             else:
-                job.current_stage = "EXTRACTION_COMPLETE"
-                job.progress_percent = 65.0
+                update_job_progress_monotonic(
+                    db, job, 65.0, stage="EXTRACTION_COMPLETE", commit=False
+                )
             db.commit()
 
             return VideoPipelineRunSummary(
@@ -666,10 +810,42 @@ class VideoExtractionPipelineService:
                 processing_time_sec=elapsed_sec,
                 track_summaries=track_summaries,
             )
+        except JobCancelledError:
+            db.rollback()
+            job_row = db.get(VideoJob, persisted_job_id)
+            if job_row is not None:
+                job_row.status = JobStatus.CANCELLED
+                job_row.current_stage = "CANCELLED"
+                job_row.processing_time_sec = round(time.perf_counter() - start_time, 4)
+                job_row.completed_at = datetime.now(timezone.utc)
+                db.commit()
+            raise
         except Exception as exc:
-            job.status = JobStatus.FAILED
-            job.current_stage = "FAILED"
-            job.error_message = str(exc)
-            job.completed_at = datetime.now(timezone.utc)
-            db.commit()
+            logger.exception(
+                "VideoExtractionPipelineService failed on VideoJob %s: %s",
+                persisted_job_id,
+                exc,
+            )
+            try:
+                db.rollback()
+            except Exception as rb_exc:
+                logger.warning("Rollback after pipeline failure raised: %s", rb_exc)
+            try:
+                failed_job = db.get(VideoJob, persisted_job_id)
+                if failed_job is not None:
+                    failed_job.status = JobStatus.FAILED
+                    failed_job.current_stage = "FAILED"
+                    failed_job.error_message = str(exc)
+                    failed_job.completed_at = datetime.now(timezone.utc)
+                    db.commit()
+            except Exception as mark_exc:
+                logger.warning(
+                    "Failed to persist FAILED status for VideoJob %s after error: %s",
+                    persisted_job_id,
+                    mark_exc,
+                )
+                try:
+                    db.rollback()
+                except Exception:
+                    pass
             raise

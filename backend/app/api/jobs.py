@@ -667,15 +667,14 @@ def override_track_eligibility(
         }
 
     # Promoting track to CATALOG_CANDIDATE
-    for o in track_obs:
-        o.is_coco_product_candidate = True
-        if o.processing_status == "CONTEXT_EXCLUDED":
-            o.processing_status = "SELECTED_REPRESENTATIVE" if o.is_representative_frame else "DETECTED"
-
     best_obs = next((o for o in track_obs if o.is_representative_frame), track_obs[0])
-    best_obs.is_representative_frame = True
 
     if existing_prod is not None:
+        for o in track_obs:
+            o.is_coco_product_candidate = True
+            if o.processing_status == "CONTEXT_EXCLUDED":
+                o.processing_status = "SELECTED_REPRESENTATIVE" if o.is_representative_frame else "DETECTED"
+        best_obs.is_representative_frame = True
         prev_status = existing_prod.review_status.value
         existing_prod.is_archived = False
         existing_prod.review_status = ReviewStatus.NEEDS_REVIEW
@@ -706,16 +705,45 @@ def override_track_eligibility(
             "product_id": existing_prod.id,
         }
 
-    # Extract on-demand crop/mask/RGBA assets from the source video if missing
-    if (not best_obs.rgba_asset_path or not Path(best_obs.rgba_asset_path).exists()) and Path(job.file_path).exists():
+    # Snapshot scalar metadata before closing the read transaction so we NEVER hold
+    # an open SQLite transaction while waiting for or executing GPU segmentation.
+    best_obs_id = int(best_obs.id)
+    best_frame_index = int(best_obs.frame_index)
+    best_class_id = int(best_obs.coco_class_id or 0)
+    best_class_name = str(best_obs.coco_class_name)
+    best_det_conf = float(best_obs.detection_confidence or 0.0)
+    best_bbox_xyxy = (
+        float(best_obs.bbox_x1),
+        float(best_obs.bbox_y1),
+        float(best_obs.bbox_x2),
+        float(best_obs.bbox_y2),
+    )
+    best_area_ratio = float(best_obs.visible_area_ratio or 0.0)
+    best_timestamp_sec = float(best_obs.timestamp_sec or 0.0)
+    job_file_path = str(job.file_path)
+    needs_on_demand_seg = (
+        (not best_obs.rgba_asset_path or not Path(best_obs.rgba_asset_path).exists())
+        and Path(job_file_path).exists()
+    )
+
+    seg_out = None
+    frame_dims: Optional[tuple[int, int]] = None
+    if needs_on_demand_seg:
+        from backend.app.services.gpu_coordinator import (
+            GPUExecutionBusyError,
+            get_shared_segmentation_service,
+            gpu_execution_lock,
+        )
         from backend.app.services.hybrid_segmentation_service import HybridSegmentationService
         from backend.app.services.yolo_service import DetectionInstance
-        import numpy as np
 
-        cap = cv2.VideoCapture(job.file_path)
+        # Release the read transaction before video I/O and GPU serialization wait
+        db.rollback()
+
+        cap = cv2.VideoCapture(job_file_path)
         frame_bgr = None
         try:
-            cap.set(cv2.CAP_PROP_POS_FRAMES, best_obs.frame_index)
+            cap.set(cv2.CAP_PROP_POS_FRAMES, best_frame_index)
             ok, frame_bgr = cap.read()
             if not ok:
                 frame_bgr = None
@@ -723,105 +751,150 @@ def override_track_eligibility(
             cap.release()
 
         if frame_bgr is not None:
-            seg_svc = HybridSegmentationService()
+            h_f, w_f = frame_bgr.shape[:2]
+            frame_dims = (h_f, w_f)
+            bbox_mask = HybridSegmentationService.build_bbox_fallback_mask(
+                best_bbox_xyxy, frame_h=h_f, frame_w=w_f
+            )
             det = DetectionInstance(
                 detection_index=0,
-                class_id=best_obs.coco_class_id or 0,
-                class_name=best_obs.coco_class_name,
+                class_id=best_class_id,
+                class_name=best_class_name,
                 is_coco_product_candidate=True,
-                confidence=best_obs.detection_confidence,
-                bbox_xyxy=(best_obs.bbox_x1, best_obs.bbox_y1, best_obs.bbox_x2, best_obs.bbox_y2),
+                confidence=best_det_conf,
+                bbox_xyxy=best_bbox_xyxy,
                 bbox_xywh=(
-                    best_obs.bbox_x1,
-                    best_obs.bbox_y1,
-                    best_obs.bbox_x2 - best_obs.bbox_x1,
-                    best_obs.bbox_y2 - best_obs.bbox_y1,
+                    best_bbox_xyxy[0],
+                    best_bbox_xyxy[1],
+                    max(0.0, best_bbox_xyxy[2] - best_bbox_xyxy[0]),
+                    max(0.0, best_bbox_xyxy[3] - best_bbox_xyxy[1]),
                 ),
-                area_ratio=best_obs.visible_area_ratio,
-                instance_mask=np.ones(frame_bgr.shape[:2], dtype=np.uint8),
+                area_ratio=best_area_ratio,
+                instance_mask=bbox_mask,
+                has_instance_mask=False,
                 track_id=track_id,
-                frame_index=best_obs.frame_index,
-                timestamp_sec=best_obs.timestamp_sec,
+                frame_index=best_frame_index,
+                timestamp_sec=best_timestamp_sec,
             )
-            seg_out = seg_svc.extract_and_segment_observation(
-                frame_bgr=frame_bgr,
-                detection=det,
-                job_id=job.id,
-                observation_id=best_obs.id,
-            )
-            best_obs.source_frame_path = seg_out.source_frame_path
-            best_obs.original_crop_path = seg_out.original_crop_path
-            best_obs.segmentation_mask_path = seg_out.segmentation_mask_path
-            best_obs.rgba_asset_path = seg_out.rgba_asset_path
-            best_obs.segmentation_iou_agreement = seg_out.agreement_iou
-            best_obs.mask_coverage_ratio = seg_out.selected_mask_coverage
-            best_obs.mask_is_valid = seg_out.mask_is_valid
-            best_obs.segmentation_model_used = seg_out.segmentation_model_used
-            best_obs.processing_status = "SEGMENTED"
+            try:
+                with gpu_execution_lock("track_promotion_segmentation", timeout_sec=30.0):
+                    seg_svc = get_shared_segmentation_service()
+                    seg_out = seg_svc.extract_and_segment_observation(
+                        frame_bgr=frame_bgr,
+                        detection=det,
+                        job_id=job_id,
+                        observation_id=best_obs_id,
+                    )
+            except GPUExecutionBusyError as busy_err:
+                raise HTTPException(
+                    status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                    detail=str(busy_err),
+                    headers={"Retry-After": "5"},
+                ) from busy_err
+            except Exception as seg_err:
+                raise HTTPException(
+                    status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+                    detail="On-demand track segmentation failed; please retry.",
+                ) from seg_err
 
-            h_f, w_f = frame_bgr.shape[:2]
-            db.add_all(
-                [
-                    ProductAsset(
-                        observation_id=best_obs.id,
-                        video_job_id=job.id,
-                        asset_type=AssetType.SOURCE_FRAME,
-                        file_path=seg_out.source_frame_path,
-                        width=w_f,
-                        height=h_f,
-                        channels=3,
-                        has_alpha_channel=False,
-                        file_size_bytes=Path(seg_out.source_frame_path).stat().st_size,
-                        quality_score=best_obs.quality_score,
-                        is_primary=False,
-                        source_timestamp_sec=best_obs.timestamp_sec,
-                    ),
-                    ProductAsset(
-                        observation_id=best_obs.id,
-                        video_job_id=job.id,
-                        asset_type=AssetType.ORIGINAL_CROP,
-                        file_path=seg_out.original_crop_path,
-                        width=seg_out.width,
-                        height=seg_out.height,
-                        channels=3,
-                        has_alpha_channel=False,
-                        file_size_bytes=Path(seg_out.original_crop_path).stat().st_size,
-                        quality_score=best_obs.quality_score,
-                        is_primary=False,
-                        source_timestamp_sec=best_obs.timestamp_sec,
-                    ),
-                    ProductAsset(
-                        observation_id=best_obs.id,
-                        video_job_id=job.id,
-                        asset_type=AssetType.SEGMENTATION_MASK,
-                        file_path=seg_out.segmentation_mask_path,
-                        width=seg_out.width,
-                        height=seg_out.height,
-                        channels=1,
-                        has_alpha_channel=False,
-                        file_size_bytes=Path(seg_out.segmentation_mask_path).stat().st_size,
-                        quality_score=best_obs.quality_score,
-                        is_primary=False,
-                        source_timestamp_sec=best_obs.timestamp_sec,
-                    ),
-                    ProductAsset(
-                        observation_id=best_obs.id,
-                        video_job_id=job.id,
-                        asset_type=AssetType.RGBA_CUTOUT,
-                        file_path=seg_out.rgba_asset_path,
-                        width=seg_out.width,
-                        height=seg_out.height,
-                        channels=4,
-                        has_alpha_channel=True,
-                        file_size_bytes=seg_out.rgba_file_size_bytes,
-                        sha256_hash=seg_out.rgba_sha256,
-                        quality_score=best_obs.quality_score,
-                        is_primary=True,
-                        source_timestamp_sec=best_obs.timestamp_sec,
-                    ),
-                ]
-            )
-            db.flush()
+        # Re-fetch fresh ORM instances for the short atomic write transaction
+        job = db.get(VideoJob, job_id)
+        if job is None:
+            raise HTTPException(status_code=404, detail=f"VideoJob {job_id} not found")
+        track_obs = list(
+            db.scalars(
+                select(ProductObservation)
+                .where(
+                    ProductObservation.video_job_id == job_id,
+                    ProductObservation.track_id == track_id,
+                )
+                .order_by(ProductObservation.quality_score.desc())
+            ).all()
+        )
+        best_obs = next((o for o in track_obs if o.id == best_obs_id), track_obs[0])
+
+    for o in track_obs:
+        o.is_coco_product_candidate = True
+        if o.processing_status == "CONTEXT_EXCLUDED":
+            o.processing_status = "SELECTED_REPRESENTATIVE" if o.is_representative_frame else "DETECTED"
+    best_obs.is_representative_frame = True
+
+    mask_source_label = "existing_asset"
+    if seg_out is not None and frame_dims is not None:
+        h_f, w_f = frame_dims
+        mask_source_label = getattr(seg_out, "mask_source", "estimated_bbox_fallback")
+        best_obs.source_frame_path = seg_out.source_frame_path
+        best_obs.original_crop_path = seg_out.original_crop_path
+        best_obs.segmentation_mask_path = seg_out.segmentation_mask_path
+        best_obs.rgba_asset_path = seg_out.rgba_asset_path
+        best_obs.segmentation_iou_agreement = seg_out.agreement_iou
+        best_obs.mask_coverage_ratio = seg_out.selected_mask_coverage
+        best_obs.mask_is_valid = seg_out.mask_is_valid
+        best_obs.segmentation_model_used = seg_out.segmentation_model_used
+        best_obs.processing_status = "SEGMENTED"
+
+        db.add_all(
+            [
+                ProductAsset(
+                    observation_id=best_obs.id,
+                    video_job_id=job.id,
+                    asset_type=AssetType.SOURCE_FRAME,
+                    file_path=seg_out.source_frame_path,
+                    width=w_f,
+                    height=h_f,
+                    channels=3,
+                    has_alpha_channel=False,
+                    file_size_bytes=Path(seg_out.source_frame_path).stat().st_size,
+                    quality_score=best_obs.quality_score,
+                    is_primary=False,
+                    source_timestamp_sec=best_obs.timestamp_sec,
+                ),
+                ProductAsset(
+                    observation_id=best_obs.id,
+                    video_job_id=job.id,
+                    asset_type=AssetType.ORIGINAL_CROP,
+                    file_path=seg_out.original_crop_path,
+                    width=seg_out.width,
+                    height=seg_out.height,
+                    channels=3,
+                    has_alpha_channel=False,
+                    file_size_bytes=Path(seg_out.original_crop_path).stat().st_size,
+                    quality_score=best_obs.quality_score,
+                    is_primary=False,
+                    source_timestamp_sec=best_obs.timestamp_sec,
+                ),
+                ProductAsset(
+                    observation_id=best_obs.id,
+                    video_job_id=job.id,
+                    asset_type=AssetType.SEGMENTATION_MASK,
+                    file_path=seg_out.segmentation_mask_path,
+                    width=seg_out.width,
+                    height=seg_out.height,
+                    channels=1,
+                    has_alpha_channel=False,
+                    file_size_bytes=Path(seg_out.segmentation_mask_path).stat().st_size,
+                    quality_score=best_obs.quality_score,
+                    is_primary=False,
+                    source_timestamp_sec=best_obs.timestamp_sec,
+                ),
+                ProductAsset(
+                    observation_id=best_obs.id,
+                    video_job_id=job.id,
+                    asset_type=AssetType.RGBA_CUTOUT,
+                    file_path=seg_out.rgba_asset_path,
+                    width=seg_out.width,
+                    height=seg_out.height,
+                    channels=4,
+                    has_alpha_channel=True,
+                    file_size_bytes=seg_out.rgba_file_size_bytes,
+                    sha256_hash=seg_out.rgba_sha256,
+                    quality_score=best_obs.quality_score,
+                    is_primary=True,
+                    source_timestamp_sec=best_obs.timestamp_sec,
+                ),
+            ]
+        )
+        db.flush()
 
     from backend.app.services.quality_engine import QualityAndReliabilityEngine
 
@@ -831,7 +904,7 @@ def override_track_eligibility(
     seg_gate = qe.evaluate_segmentation_quality_gate(
         mask_is_valid=best_obs.mask_is_valid,
         mask_coverage_ratio=best_obs.mask_coverage_ratio,
-        border_leakage_ratio=0.0,
+        border_leakage_ratio=seg_out.border_leakage_ratio if seg_out is not None else 0.0,
         truncation_score=best_obs.truncation_score,
         sharpness_score=best_obs.sharpness_score,
         exposure_score=best_obs.exposure_score,
@@ -841,11 +914,19 @@ def override_track_eligibility(
         min_crop_dim_px=min(crop_w, crop_h) if crop_w > 0 and crop_h > 0 else None,
     )
 
+    # Conservative identity confidence for unverified promoted tracks:
+    # detection confidence != verified product identity confidence.
+    unverified_identity_conf = round(
+        min(0.35, max(0.0, float(best_obs.detection_confidence or 0.0) * 0.35)),
+        4,
+    )
+
     new_prod = Product(
         canonical_name=f"{best_obs.coco_class_name.title()} (Promoted Track #{track_id})",
         category=best_obs.coco_class_name,
         brand="unknown",
         description=f"Promoted from context track #{track_id} on VideoJob #{job.id}: {payload.reason}",
+        is_verified_identity=False,
         source_track_ids_json=[track_id],
         representative_observation_id=best_obs.id,
         representative_image_path=best_obs.rgba_asset_path or best_obs.original_crop_path,
@@ -853,15 +934,19 @@ def override_track_eligibility(
             "catalog_role": "CATALOG_CANDIDATE",
             "eligibility_overridden": True,
             "promoted_by": payload.reviewer,
+            "detection_confidence": round(float(best_obs.detection_confidence or 0.0), 4),
+            "product_identity_confidence": unverified_identity_conf,
+            "mask_source": mask_source_label,
         },
         quality_summary_json={
             "quality_gate_status": seg_gate.status.value,
             "quality_gate": seg_gate.to_dict(),
+            "mask_source": mask_source_label,
         },
         review_status=ReviewStatus.NEEDS_REVIEW,
         review_reason=f"Promoted from context by {payload.reviewer}: {payload.reason}",
         overall_confidence=best_obs.quality_score,
-        identity_confidence=1.0,
+        identity_confidence=unverified_identity_conf,
         ocr_confidence=best_obs.ocr_confidence,
         segmentation_quality_score=best_obs.segmentation_iou_agreement or 0.0,
         primary_video_job_id=job.id,

@@ -1,6 +1,14 @@
+import {
+  buildDemoCatalogExport,
+  createDemoApiClient,
+  getDemoAssetFileUrl,
+  getDemoJobVideoUrl,
+  isDemoMode,
+} from './demoProvider';
 import type {
   AgentEscalationSummary,
   AgentExecutionLog,
+  AgentStatusResponse,
   AttributeCorrectionPayload,
   BulkApproveResponse,
   CatalogMode,
@@ -68,12 +76,18 @@ export function getSafeAssetFileUrl(assetId: number | null | undefined): string 
   if (!assetId || !Number.isFinite(assetId) || assetId <= 0) {
     return null;
   }
+  if (isDemoMode()) {
+    return getDemoAssetFileUrl(assetId);
+  }
   return buildApiUrl(`/api/v1/assets/${assetId}/file`);
 }
 
 export function getSafeJobVideoUrl(jobId: number | null | undefined): string | null {
   if (!jobId || !Number.isFinite(jobId) || jobId <= 0) {
     return null;
+  }
+  if (isDemoMode()) {
+    return getDemoJobVideoUrl(jobId);
   }
   return buildApiUrl(`/api/v1/jobs/${jobId}/video`);
 }
@@ -161,6 +175,18 @@ export function uploadVideoCancellable(
   file: File,
   options: VideoUploadOptions = {}
 ): CancellableUploadHandle {
+  if (isDemoMode()) {
+    return {
+      promise: Promise.reject(
+        new ApiError(
+          403,
+          'Live video upload and GPU inference are disabled in static Demo Mode. Explore the five recorded example videos in Processing Jobs or Product Catalog.'
+        )
+      ),
+      abort: () => undefined,
+    };
+  }
+
   const form = new FormData();
   form.append('file', file);
   form.append('target_fps', String(options.target_fps ?? 4.0));
@@ -236,6 +262,22 @@ export async function downloadExportFile(
   endpointPath: string,
   fallbackFilename: string
 ): Promise<void> {
+  if (isDemoMode()) {
+    const { blob, filename } = buildDemoCatalogExport(
+      endpointPath,
+      (status, detail) => new ApiError(status, detail)
+    );
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = filename || fallbackFilename;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
+    return;
+  }
+
   const headers = new Headers();
   if (_reviewerToken) {
     headers.set('X-API-Token', _reviewerToken);
@@ -269,7 +311,9 @@ export async function downloadExportFile(
   setTimeout(() => URL.revokeObjectURL(url), 1000);
 }
 
-export const apiClient = {
+const _demoApiClient = createDemoApiClient((status, detail) => new ApiError(status, detail));
+
+const _liveApiClient = {
   getAuthStatus: () =>
     requestJson<{
       auth_enforced: boolean;
@@ -421,6 +465,7 @@ export const apiClient = {
       true
     ),
 
+  getAgentStatus: () => requestJson<AgentStatusResponse>('/api/v1/agent/status'),
   listAgentLogs: (params?: {
     video_job_id?: number;
     product_id?: number;
@@ -449,4 +494,114 @@ export const apiClient = {
     const qs = videoJobId !== undefined ? `?video_job_id=${videoJobId}` : '';
     return requestJson<AgentEscalationSummary[]>(`/api/v1/agent/escalations${qs}`);
   },
+};
+
+export const apiClient: typeof _liveApiClient = {
+  getAuthStatus: () =>
+    isDemoMode() ? _demoApiClient.getAuthStatus() : _liveApiClient.getAuthStatus(),
+  loginSession: (token, operator_label) =>
+    isDemoMode()
+      ? _demoApiClient.loginSession(token, operator_label)
+      : _liveApiClient.loginSession(token, operator_label),
+  logoutSession: () =>
+    isDemoMode() ? _demoApiClient.logoutSession() : _liveApiClient.logoutSession(),
+  getSystemHealth: () =>
+    isDemoMode() ? _demoApiClient.getSystemHealth() : _liveApiClient.getSystemHealth(),
+  getSystemMetrics: () =>
+    isDemoMode() ? _demoApiClient.getSystemMetrics() : _liveApiClient.getSystemMetrics(),
+  listJobs: (params) =>
+    isDemoMode() ? _demoApiClient.listJobs(params) : _liveApiClient.listJobs(params),
+  getJob: (jobId) => (isDemoMode() ? _demoApiClient.getJob(jobId) : _liveApiClient.getJob(jobId)),
+  getJobProgress: (jobId) =>
+    isDemoMode() ? _demoApiClient.getJobProgress(jobId) : _liveApiClient.getJobProgress(jobId),
+  getJobSummary: (jobId) =>
+    isDemoMode() ? _demoApiClient.getJobSummary(jobId) : _liveApiClient.getJobSummary(jobId),
+  getCatalogModes: () =>
+    isDemoMode() ? _demoApiClient.getCatalogModes() : _liveApiClient.getCatalogModes(),
+  overrideTrackEligibility: (jobId, trackId, payload) =>
+    isDemoMode()
+      ? _demoApiClient.overrideTrackEligibility(jobId, trackId, payload)
+      : _liveApiClient.overrideTrackEligibility(jobId, trackId, payload),
+  retryJob: (jobId) =>
+    isDemoMode() ? _demoApiClient.retryJob(jobId) : _liveApiClient.retryJob(jobId),
+  cancelJob: (jobId) =>
+    isDemoMode() ? _demoApiClient.cancelJob(jobId) : _liveApiClient.cancelJob(jobId),
+  getJobObservations: (jobId, representativeOnly, limit) =>
+    isDemoMode()
+      ? _demoApiClient.getJobObservations(jobId, representativeOnly, limit)
+      : _liveApiClient.getJobObservations(jobId, representativeOnly, limit),
+  getJobAssets: (jobId, limit) =>
+    isDemoMode()
+      ? _demoApiClient.getJobAssets(jobId, limit)
+      : _liveApiClient.getJobAssets(jobId, limit),
+  listProductsPaged: (params) =>
+    isDemoMode()
+      ? _demoApiClient.listProductsPaged(params)
+      : _liveApiClient.listProductsPaged(params),
+  getProduct: (productId) =>
+    isDemoMode() ? _demoApiClient.getProduct(productId) : _liveApiClient.getProduct(productId),
+  getProductObservations: (productId) =>
+    isDemoMode()
+      ? _demoApiClient.getProductObservations(productId)
+      : _liveApiClient.getProductObservations(productId),
+  getProductAssets: (productId) =>
+    isDemoMode()
+      ? _demoApiClient.getProductAssets(productId)
+      : _liveApiClient.getProductAssets(productId),
+  getProductAttributes: (productId) =>
+    isDemoMode()
+      ? _demoApiClient.getProductAttributes(productId)
+      : _liveApiClient.getProductAttributes(productId),
+  getProductOcr: (productId) =>
+    isDemoMode()
+      ? _demoApiClient.getProductOcr(productId)
+      : _liveApiClient.getProductOcr(productId),
+  getProductIdentity: (productId) =>
+    isDemoMode()
+      ? _demoApiClient.getProductIdentity(productId)
+      : _liveApiClient.getProductIdentity(productId),
+  getProductHistory: (productId) =>
+    isDemoMode()
+      ? _demoApiClient.getProductHistory(productId)
+      : _liveApiClient.getProductHistory(productId),
+  getPendingReviewQueue: (limit, offset) =>
+    isDemoMode()
+      ? _demoApiClient.getPendingReviewQueue(limit, offset)
+      : _liveApiClient.getPendingReviewQueue(limit, offset),
+  correctProductAttributes: (productId, payload) =>
+    isDemoMode()
+      ? _demoApiClient.correctProductAttributes(productId, payload)
+      : _liveApiClient.correctProductAttributes(productId, payload),
+  approveProduct: (productId, payload) =>
+    isDemoMode()
+      ? _demoApiClient.approveProduct(productId, payload)
+      : _liveApiClient.approveProduct(productId, payload),
+  rejectProduct: (productId, payload) =>
+    isDemoMode()
+      ? _demoApiClient.rejectProduct(productId, payload)
+      : _liveApiClient.rejectProduct(productId, payload),
+  bulkApproveProducts: (payload) =>
+    isDemoMode()
+      ? _demoApiClient.bulkApproveProducts(payload)
+      : _liveApiClient.bulkApproveProducts(payload),
+  resolveDuplicate: (candidateId, payload) =>
+    isDemoMode()
+      ? _demoApiClient.resolveDuplicate(candidateId, payload)
+      : _liveApiClient.resolveDuplicate(candidateId, payload),
+  getAgentStatus: () =>
+    isDemoMode() ? _demoApiClient.getAgentStatus() : _liveApiClient.getAgentStatus(),
+  listAgentLogs: (params) =>
+    isDemoMode() ? _demoApiClient.listAgentLogs(params) : _liveApiClient.listAgentLogs(params),
+  getJobAgentHistory: (jobId) =>
+    isDemoMode()
+      ? _demoApiClient.getJobAgentHistory(jobId)
+      : _liveApiClient.getJobAgentHistory(jobId),
+  getProductAgentDecisions: (productId) =>
+    isDemoMode()
+      ? _demoApiClient.getProductAgentDecisions(productId)
+      : _liveApiClient.getProductAgentDecisions(productId),
+  getAgentEscalations: (videoJobId) =>
+    isDemoMode()
+      ? _demoApiClient.getAgentEscalations(videoJobId)
+      : _liveApiClient.getAgentEscalations(videoJobId),
 };

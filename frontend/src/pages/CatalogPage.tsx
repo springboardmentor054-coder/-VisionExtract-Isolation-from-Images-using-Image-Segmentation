@@ -130,45 +130,49 @@ export const CatalogPage: React.FC = () => {
   return (
     <div className="space-y-6">
       <PageHeader
+        eyebrow="VISUAL PRODUCT COLLECTION"
         title="Product Catalog"
         badge={`${total} Records`}
-        subtitle={`Deduplicated product records with transparent cutouts, original crops, and audit state.${
+        subtitle={`Deduplicated product records with transparent SAM 2.1 / YOLO11 cutouts, original crops, and evidence provenance.${
           videoJobId ? ` Filtered to VideoJob #${videoJobId}.` : ''
         }`}
         actions={
           <div className="flex flex-wrap items-center gap-2">
-            <div className="flex items-center gap-1 rounded-lg border border-slate-800 bg-[#0D1322] p-1">
+            <div className="flex items-center gap-1 rounded-sm border border-[#222228] bg-[#111114] p-1">
               <button
                 type="button"
+                aria-pressed={imageMode === 'RGBA_CUTOUT'}
                 onClick={() => setImageMode('RGBA_CUTOUT')}
-                className={`px-3 py-1.5 rounded-md text-xs font-medium transition-colors ${
+                className={`px-3 py-1.5 rounded-sm font-mono text-[11px] uppercase tracking-wider transition-colors ${
                   imageMode === 'RGBA_CUTOUT'
-                    ? 'bg-blue-600 text-white'
-                    : 'text-slate-400 hover:text-white'
+                    ? 'bg-[#D4FF00] text-[#09090B] font-semibold'
+                    : 'text-[#A1A1AA] hover:text-white'
                 }`}
               >
                 RGBA Cutouts
               </button>
               <button
                 type="button"
+                aria-pressed={imageMode === 'ORIGINAL_CROP'}
                 onClick={() => setImageMode('ORIGINAL_CROP')}
-                className={`px-3 py-1.5 rounded-md text-xs font-medium transition-colors ${
+                className={`px-3 py-1.5 rounded-sm font-mono text-[11px] uppercase tracking-wider transition-colors ${
                   imageMode === 'ORIGINAL_CROP'
-                    ? 'bg-blue-600 text-white'
-                    : 'text-slate-400 hover:text-white'
+                    ? 'bg-[#D4FF00] text-[#09090B] font-semibold'
+                    : 'text-[#A1A1AA] hover:text-white'
                 }`}
               >
                 Original Crops
               </button>
             </div>
 
-            <div className="flex items-center gap-1 rounded-lg border border-slate-800 bg-[#0D1322] p-1">
+            <div className="flex items-center gap-1 rounded-sm border border-[#222228] bg-[#111114] p-1">
               <button
                 type="button"
                 aria-label="Grid view"
+                aria-pressed={viewMode === 'grid'}
                 onClick={() => setViewMode('grid')}
-                className={`p-1.5 rounded-md transition-colors ${
-                  viewMode === 'grid' ? 'bg-slate-800 text-white' : 'text-slate-400 hover:text-white'
+                className={`p-1.5 rounded-sm transition-colors ${
+                  viewMode === 'grid' ? 'bg-[#222228] text-[#D4FF00]' : 'text-[#A1A1AA] hover:text-white'
                 }`}
               >
                 <LayoutGrid className="w-4 h-4" />
@@ -176,9 +180,10 @@ export const CatalogPage: React.FC = () => {
               <button
                 type="button"
                 aria-label="List view"
+                aria-pressed={viewMode === 'list'}
                 onClick={() => setViewMode('list')}
-                className={`p-1.5 rounded-md transition-colors ${
-                  viewMode === 'list' ? 'bg-slate-800 text-white' : 'text-slate-400 hover:text-white'
+                className={`p-1.5 rounded-sm transition-colors ${
+                  viewMode === 'list' ? 'bg-[#222228] text-[#D4FF00]' : 'text-[#A1A1AA] hover:text-white'
                 }`}
               >
                 <List className="w-4 h-4" />

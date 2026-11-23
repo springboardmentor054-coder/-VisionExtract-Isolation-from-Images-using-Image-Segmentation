@@ -48,6 +48,9 @@ const DuplicateComparisonCard: React.FC<{
 
   const ev = (dup.evidence_json ?? {}) as Record<string, unknown>;
   const simultaneousOverlap = Boolean(ev.simultaneous_frame_overlap);
+  const cannotLink = Boolean(ev.cannot_link);
+  const cooccurringDisjoint =
+    typeof ev.cooccurring_disjoint_frames === 'number' ? ev.cooccurring_disjoint_frames : 0;
   const bothHaveOcr = Boolean(ev.both_have_ocr);
   const catCompat = String(
     ev.category_compatibility ||
@@ -57,7 +60,7 @@ const DuplicateComparisonCard: React.FC<{
 
   return (
     <div
-      className="rounded-xl border border-slate-800 bg-[#070B14] p-4 space-y-3 text-xs"
+      className="rounded-lg border border-[#222228] bg-[#0C0C0F] p-4 space-y-3 text-xs"
       data-testid={`duplicate-card-${dup.id}`}
     >
       <div className="flex flex-wrap items-center justify-between gap-2">
@@ -65,15 +68,22 @@ const DuplicateComparisonCard: React.FC<{
           Candidate #{dup.id}: Track #{dup.track_a_id ?? '—'} (Prod #{dup.product_a_id}) ↔ Track #
           {dup.track_b_id ?? '—'} (Prod #{dup.product_b_id})
         </div>
-        <span
-          className={`px-2 py-0.5 rounded text-[10px] font-semibold border ${
-            dup.decision === 'AUTO_MERGED'
-              ? 'bg-emerald-500/15 border-emerald-500/30 text-emerald-300'
-              : 'bg-amber-500/15 border-amber-500/30 text-amber-300'
-          }`}
-        >
-          Decision: {dup.decision}
-        </span>
+        <div className="flex flex-wrap items-center gap-1.5">
+          {cannotLink && (
+            <span className="px-2 py-0.5 rounded-sm font-mono text-[10px] uppercase bg-rose-500/15 border border-rose-500/35 text-rose-300">
+              Cannot-Link ({cooccurringDisjoint} frames)
+            </span>
+          )}
+          <span
+            className={`px-2 py-0.5 rounded-sm font-mono text-[10px] uppercase border ${
+              dup.decision === 'AUTO_MERGED'
+                ? 'bg-emerald-500/15 border-emerald-500/30 text-emerald-300'
+                : 'bg-amber-500/15 border-amber-500/30 text-amber-300'
+            }`}
+          >
+            Decision: {dup.decision}
+          </span>
+        </div>
       </div>
 
       {/* Multi-modal Identity Evidence Breakdown */}

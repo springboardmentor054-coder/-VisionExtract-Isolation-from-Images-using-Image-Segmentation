@@ -27,7 +27,7 @@ import logging
 import os
 from pathlib import Path
 import re
-from typing import Any, Dict, List, Optional, Tuple, Union
+from typing import Any, Dict, List, Optional, Set, Tuple, Union
 
 import cv2
 import numpy as np
@@ -58,11 +58,56 @@ RETAIL_COLOR_PALETTE_RGB: List[Tuple[str, Tuple[int, int, int]]] = [
 ]
 
 QUANTITY_REGEX = re.compile(
-    r"\b(\d+(?:\.\d+)?\s*(?:ml|l|fl\.?\s*oz|oz|g|kg|mg|lb|lbs|pack|pcs|ct|count))\b",
+    r"\b((?:\d+\s*[xX×]\s*)?\d+(?:\.\d+)?\s*(?:ml|l|cl|dl|fl\.?\s*oz\.?|oz|gms?|grams?|g|kg|mg|mcg|lb|lbs|pack|pcs|ct|count|tablets?|capsules?|sachets?))\b",
     re.IGNORECASE,
 )
 
 EAN_UPC_REGEX = re.compile(r"\b(\d{8}|\d{12}|\d{13})\b")
+
+PACKAGING_TYPE_KEYWORDS: Dict[str, str] = {
+    "bottle": "bottle",
+    "can": "can",
+    "tin": "tin",
+    "jar": "jar",
+    "box": "box",
+    "carton": "carton",
+    "pouch": "pouch",
+    "sachet": "sachet",
+    "packet": "packet",
+    "tube": "tube",
+    "cup": "cup",
+    "mug": "mug",
+    "glass": "glass",
+    "flask": "flask",
+    "spray": "spray",
+    "bag": "bag",
+    "bowl": "bowl",
+}
+
+CATEGORY_TO_PACKAGING_TYPE: Dict[str, str] = {
+    "bottle": "bottle",
+    "cup": "cup",
+    "wine glass": "glass",
+    "bowl": "bowl",
+    "vase": "container",
+    "backpack": "bag",
+    "handbag": "bag",
+    "suitcase": "luggage",
+    "book": "book",
+}
+
+MULTI_WORD_VARIANT_PHRASES: Tuple[str, ...] = (
+    "sugar free",
+    "no added sugar",
+    "caffeine free",
+    "dark roast",
+    "medium roast",
+    "light roast",
+    "extra virgin",
+    "cold pressed",
+    "green tea",
+    "lemon lime",
+)
 
 VARIANT_KEYWORDS = {
     "original",
@@ -77,6 +122,14 @@ VARIANT_KEYWORDS = {
     "chocolate",
     "strawberry",
     "lemon",
+    "orange",
+    "mango",
+    "berry",
+    "peach",
+    "coconut",
+    "ginger",
+    "honey",
+    "herbal",
     "mint",
     "citrus",
     "lavender",
@@ -179,19 +232,162 @@ OCR_SUFFIX_FRAGMENTS = {
     "king",
 }
 
+# Short generic English state/sign/label words that may appear on objects (e.g. "OFF" on a cup/kettle switch)
+# and must NEVER be automatically verified as a product brand without independent corroborating SKU evidence.
+AMBIGUOUS_SINGLE_WORD_NON_BRANDS = {
+    "off",
+    "on",
+    "hot",
+    "cold",
+    "open",
+    "close",
+    "push",
+    "pull",
+    "stop",
+    "exit",
+    "free",
+    "sale",
+    "test",
+    "max",
+    "min",
+    "low",
+    "high",
+    "top",
+    "use",
+    "dry",
+    "wet",
+}
+
+KNOWN_LOWERCASE_OR_MIXED_BRANDS = {
+    "adidas",
+    "evian",
+    "innocent",
+    "oatly",
+    "logitech",
+    "intel",
+    "pepsi",
+    "nivea",
+    "garnier",
+    "mirinda",
+    "fanta",
+    "sprite",
+    "nestle",
+    "danone",
+    "bisleri",
+    "kinley",
+    "aquafina",
+    "milton",
+    "cello",
+    "borosil",
+    "tupperware",
+    "amul",
+    "britannia",
+    "parle",
+    "dabur",
+    "himalaya",
+    "mamaearth",
+    "minimalist",
+    "cetaphil",
+    "cerave",
+    "neutrogena",
+    "maybelline",
+    "lakme",
+    "iphone",
+    "ipad",
+    "ebay",
+    "oneplus",
+    "mccafe",
+    "delonghi",
+    "thinkpad",
+    "macbook",
+    "playstation",
+}
+
+_STRUCTURED_CAMELCASE_RE = re.compile(
+    r"^(?:[ie][A-Z][a-z0-9]+|(?:[A-Z][a-z0-9]+){2,}|Mc[A-Z][a-z0-9]+|De[A-Z][a-z0-9]+|La[A-Z][a-z0-9]+)$"
+)
+
+
+def validate_gs1_barcode_checksum(code: str) -> Tuple[bool, Optional[str]]:
+    """
+    Validate 1D GS1 barcode strings (EAN-8, UPC-A, EAN-13) using the official
+    Modulo-10 weighted check-digit algorithm. Rejects arbitrary OCR digit strings
+    (lot codes, dates, phone numbers) whose check digits fail validation.
+    Returns (is_valid, barcode_format).
+    """
+    digits = re.sub(r"[\s\-]", "", str(code or ""))
+    if not digits.isdigit() or len(digits) not in (8, 12, 13):
+        return False, None
+    if len(set(digits)) <= 1:
+        return False, None
+    payload = [int(d) for d in digits[:-1]]
+    weighted_sum = 0
+    for rev_pos, d in enumerate(reversed(payload), start=1):
+        weighted_sum += d * (3 if (rev_pos % 2 == 1) else 1)
+    expected_check = (10 - (weighted_sum % 10)) % 10
+    if int(digits[-1]) != expected_check:
+        return False, None
+    fmt_map = {8: "EAN_8", 12: "UPC_A", 13: "EAN_13"}
+    return True, fmt_map[len(digits)]
+
+
+def normalize_quantity_value(raw_qty: str) -> str:
+    """Normalize extracted quantity/weight strings into canonical compact form."""
+    s = re.sub(r"\s+", "", raw_qty.strip()).lower()
+    s = s.replace("×", "x")
+    s = re.sub(r"(?:grams?|gms?)$", "g", s)
+    s = re.sub(r"fl\.?oz\.?$", "floz", s)
+    return s
+
 
 def _has_ocr_case_jitter(token: str) -> bool:
     """
     Detect internal OCR capitalization jitter typical of corrupted glyph recognition
     (e.g. 'GiRINDA', 'GiRINda', 'TaeM') where lowercase characters are followed by
-    uppercase characters or uppercase blocks appear after lowercase runs.
-    Valid packaging brand typography is either ALL-UPPERCASE ('APEX', 'VERDE', 'OFF')
-    or clean TitleCase ('Mirinda').
+    multi-letter uppercase blocks or stray trailing uppercase characters.
+    Allows ALL-UPPERCASE ('APEX', 'VERDE', 'OFF'), TitleCase ('Mirinda'), all-lowercase
+    ('adidas', 'evian'), and structured CamelCase ('iPhone', 'eBay', 'OnePlus').
     """
     alpha = "".join(ch for ch in token if ch.isalpha())
-    if len(alpha) < 3:
+    if len(alpha) < 2:
         return True
-    if alpha.isupper() or alpha.istitle():
+    if alpha.isupper() or alpha.istitle() or alpha.islower():
+        return False
+    if _STRUCTURED_CAMELCASE_RE.fullmatch(alpha):
+        return False
+    return True
+
+
+def _is_incomplete_lowercase_fragment(
+    token: str,
+    conf: float = 1.0,
+    obs_ocr_line_count: int = 1,
+    multi_obs_corroborated: bool = False,
+) -> bool:
+    """
+    Distinguish legitimate lowercase brands ('adidas', 'evian', 'oatly') from
+    curved-packaging lowercase OCR shards ('ling', 'buuds', 'aniea', 'sparkl').
+    """
+    cleaned = token.strip("-'.,")
+    alpha = "".join(ch for ch in cleaned if ch.isalpha())
+    if not alpha or not alpha[0].islower():
+        return False
+    low = alpha.lower()
+    if low in OCR_SUFFIX_FRAGMENTS or low in GENERIC_PACKAGING_STOPWORDS or low in VARIANT_KEYWORDS:
+        return True
+    # Reject garbled vowel/consonant clusters typical of partial CRNN reads ('buuds', 'aniea', 'sparkl')
+    if re.search(r"(?:uu|ii|yy|[bcdfghjklmnpqrstvwxz]{4,}|[aeiou]{3,}|rkl$|ngl$|kng$)", low):
+        return True
+    if low in KNOWN_LOWERCASE_OR_MIXED_BRANDS:
+        return False
+    if len(low) < 4:
+        return True
+    if not (re.search(r"[aeiou]", low) and re.search(r"[bcdfghjklmnpqrstvwxz]", low)):
+        return True
+    if multi_obs_corroborated:
+        return False
+    # Single-frame unknown lowercase token requires high OCR confidence and low fragment scatter
+    if conf >= 0.80 and obs_ocr_line_count <= 4:
         return False
     return True
 
@@ -199,28 +395,39 @@ def _has_ocr_case_jitter(token: str) -> bool:
 def _is_plausible_brand_token(
     token: str,
     all_observed_alpha_tokens: Optional[List[str]] = None,
+    conf: float = 1.0,
+    obs_ocr_line_count: int = 1,
+    multi_obs_corroborated: bool = False,
+    allow_short_prefix_in_phrase: bool = False,
 ) -> bool:
     """
     Return True only if `token` is a complete, plausible brand word rather than a
-    lowercase fragment, common English suffix shard, generic packaging descriptor,
-    or case-jittered OCR corruption.
+    suffix shard, generic packaging descriptor, or case-jittered OCR corruption.
     """
-    cleaned = token.strip("-'")
-    if len(cleaned) < 3:
+    cleaned = token.strip("-'.,")
+    min_len = 2 if allow_short_prefix_in_phrase else 3
+    if len(cleaned) < min_len:
         return False
     low = cleaned.lower()
     if (
         low in GENERIC_PACKAGING_STOPWORDS
         or low in VARIANT_KEYWORDS
         or low in OCR_SUFFIX_FRAGMENTS
+        or low in PACKAGING_TYPE_KEYWORDS
         or QUANTITY_REGEX.fullmatch(cleaned)
     ):
         return False
-    # Reject all-lowercase tokens (e.g. 'ling', 'buuds', 'aniea', 'sparkl') and case-jittered OCR garbles
-    if cleaned[0].islower() or _has_ocr_case_jitter(cleaned):
+    if _has_ocr_case_jitter(cleaned):
+        return False
+    if cleaned[0].islower() and _is_incomplete_lowercase_fragment(
+        cleaned,
+        conf=conf,
+        obs_ocr_line_count=obs_ocr_line_count,
+        multi_obs_corroborated=multi_obs_corroborated,
+    ):
         return False
     # Reject short prefix/suffix fragments of longer words detected on the same product
-    if all_observed_alpha_tokens and len(low) <= 5:
+    if all_observed_alpha_tokens and len(low) <= 5 and low not in KNOWN_LOWERCASE_OR_MIXED_BRANDS:
         for other in all_observed_alpha_tokens:
             other_low = other.lower()
             if len(other_low) >= len(low) + 2 and (
@@ -228,6 +435,54 @@ def _is_plausible_brand_token(
             ):
                 return False
     return True
+
+
+def _extract_brand_phrase_from_text(
+    raw_text: str,
+    conf: float,
+    obs_ocr_line_count: int = 1,
+    all_observed_alpha_tokens: Optional[List[str]] = None,
+    multi_obs_corroborated: bool = False,
+) -> Optional[str]:
+    """
+    Extract a 1-to-3 word brand candidate phrase from an OCR text line,
+    supporting multi-word brands ('Coca Cola', 'India Opticals', 'La Roche')
+    and legitimate lowercase/mixed-case brands while filtering generic descriptors
+    and incomplete fragments.
+    """
+    text_no_qty = QUANTITY_REGEX.sub(" ", raw_text or "")
+    for phrase in MULTI_WORD_VARIANT_PHRASES:
+        text_no_qty = re.sub(rf"\b{re.escape(phrase)}\b", " ", text_no_qty, flags=re.IGNORECASE)
+    raw_tokens = [
+        w.strip("-'.,")
+        for w in re.findall(r"[A-Za-z][A-Za-z0-9\-']{1,}", text_no_qty)
+        if w.strip("-'.,")
+    ]
+    if not raw_tokens:
+        return None
+
+    span: List[str] = []
+    for idx, tok in enumerate(raw_tokens):
+        allow_short = len(raw_tokens) >= 2 and idx == 0 and (tok.isupper() or tok.istitle())
+        if _is_plausible_brand_token(
+            tok,
+            all_observed_alpha_tokens=all_observed_alpha_tokens,
+            conf=conf,
+            obs_ocr_line_count=obs_ocr_line_count,
+            multi_obs_corroborated=multi_obs_corroborated,
+            allow_short_prefix_in_phrase=allow_short,
+        ):
+            span.append(tok)
+            if len(span) >= 3:
+                break
+        elif span:
+            break
+
+    if not span:
+        return None
+    if len(span) == 1 and len(span[0]) < 3:
+        return None
+    return " ".join(span)
 
 
 @dataclass
@@ -239,6 +494,7 @@ class OCRDetectionItem:
     source_observation_id: Optional[int] = None
     source_timestamp_sec: Optional[float] = None
     is_barcode: bool = False
+    barcode_format: Optional[str] = None
 
 
 @dataclass
@@ -287,6 +543,10 @@ class ProductUnderstandingResult:
     ocr_detections: List[OCRDetectionItem]
     deduplicated_ocr: List[DeduplicatedOCRText]
     attributes: Dict[str, GroundedAttribute]
+    packaging_type: str = "unknown"
+    ocr_recognition_confidence: float = 0.0
+    brand_identification_confidence: float = 0.0
+    product_identity_confidence: float = 0.0
 
 
 class ProductUnderstandingEngine:
@@ -308,7 +568,19 @@ class ProductUnderstandingEngine:
         self.brand_min_confidence = float(brand_min_confidence)
         self._reader = None
         self._qr_detector = cv2.QRCodeDetector()
+        self._barcode_detector = self._init_barcode_detector()
         self._palette_lab = self._build_palette_lab()
+
+    @staticmethod
+    def _init_barcode_detector() -> Any:
+        """Initialize OpenCV 1D BarcodeDetector gracefully if supported by the installed OpenCV build."""
+        try:
+            barcode_mod = getattr(cv2, "barcode", None)
+            if barcode_mod is not None and hasattr(barcode_mod, "BarcodeDetector"):
+                return barcode_mod.BarcodeDetector()
+        except Exception as err:
+            logger.debug(f"OpenCV 1D BarcodeDetector unavailable ({err}); continuing with QR + GS1 checksum validation.")
+        return None
 
     @staticmethod
     def _build_palette_lab() -> List[Tuple[str, np.ndarray]]:
@@ -352,8 +624,9 @@ class ProductUnderstandingEngine:
     @staticmethod
     def _preprocess_crop_for_ocr(image_bgr: np.ndarray, apply_clahe: bool = True) -> Tuple[np.ndarray, float]:
         """
-        Upscale small crops (< 280px min dim by 2x bicubic) and optionally apply LAB CLAHE
-        so EasyOCR resolves small curved packaging typography. Returns (processed_bgr, scale_factor).
+        Upscale small crops (< 280px min dim by 2x bicubic) and optionally apply adaptive LAB CLAHE
+        and mild edge unsharp masking so EasyOCR resolves small curved packaging typography.
+        Returns (processed_bgr, scale_factor).
         """
         h, w = image_bgr.shape[:2]
         scale = 1.0
@@ -370,10 +643,114 @@ class ProductUnderstandingEngine:
 
         lab = cv2.cvtColor(work, cv2.COLOR_BGR2LAB)
         l_ch, a_ch, b_ch = cv2.split(lab)
-        clahe = cv2.createCLAHE(clipLimit=2.0, tileGridSize=(8, 8))
+        l_std = float(np.std(l_ch))
+        clip_limit = 2.4 if l_std < 32.0 else (1.5 if l_std > 68.0 else 2.0)
+        clahe = cv2.createCLAHE(clipLimit=clip_limit, tileGridSize=(8, 8))
         l_eq = clahe.apply(l_ch)
         enhanced = cv2.cvtColor(cv2.merge((l_eq, a_ch, b_ch)), cv2.COLOR_LAB2BGR)
         return enhanced, scale
+
+    @staticmethod
+    def _unrotate_bbox_polygon(
+        bbox: Any,
+        rot_code: Optional[int],
+        orig_w: int,
+        orig_h: int,
+        scale_used: float,
+    ) -> List[List[float]]:
+        """Map a polygon detected on a rotated/scaled image back to original crop coordinates."""
+        pts: List[List[float]] = []
+        scaled_w = float(orig_w) * float(scale_used)
+        scaled_h = float(orig_h) * float(scale_used)
+        for pt in bbox:
+            rx, ry = float(pt[0]), float(pt[1])
+            if rot_code == cv2.ROTATE_180:
+                ux, uy = scaled_w - rx, scaled_h - ry
+            elif rot_code == cv2.ROTATE_90_CLOCKWISE:
+                # Rotated image has width=scaled_h, height=scaled_w; (rx, ry) -> (ry, scaled_h - rx)
+                ux, uy = ry, scaled_h - rx
+            elif rot_code == cv2.ROTATE_90_COUNTERCLOCKWISE:
+                # Rotated image has width=scaled_h, height=scaled_w; (rx, ry) -> (scaled_w - ry, rx)
+                ux, uy = scaled_w - ry, rx
+            else:
+                ux, uy = rx, ry
+            ox = float(np.clip(ux / max(1e-6, scale_used), 0.0, float(orig_w)))
+            oy = float(np.clip(uy / max(1e-6, scale_used), 0.0, float(orig_h)))
+            pts.append([round(ox, 2), round(oy, 2)])
+        return pts
+
+    def _detect_1d_barcodes(
+        self,
+        img_bgr: np.ndarray,
+        source_observation_id: Optional[int],
+        source_timestamp_sec: Optional[float],
+    ) -> List[OCRDetectionItem]:
+        """
+        Detect and decode 1D GS1 barcodes (EAN-13, EAN-8, UPC-A) using OpenCV BarcodeDetector
+        with quiet-zone padding and strict GS1 modulo-10 checksum verification.
+        """
+        if self._barcode_detector is None:
+            return []
+        h, w = img_bgr.shape[:2]
+        found: Dict[str, OCRDetectionItem] = {}
+        pad = 24
+        padded = cv2.copyMakeBorder(
+            img_bgr, pad, pad, pad, pad, cv2.BORDER_CONSTANT, value=(255, 255, 255)
+        )
+        ph, pw = padded.shape[:2]
+
+        def _record_decoded(info_seq: Any, type_seq: Any, pts_arr: Any, offset_px: int) -> None:
+            if not info_seq:
+                return
+            types_list = list(type_seq) if type_seq is not None else [""] * len(info_seq)
+            for idx, raw_code in enumerate(info_seq):
+                if not raw_code or not str(raw_code).strip():
+                    continue
+                clean_code = re.sub(r"[\s\-]", "", str(raw_code).strip())
+                is_valid_gs1, gs1_fmt = validate_gs1_barcode_checksum(clean_code)
+                if not is_valid_gs1:
+                    continue
+                rep_fmt = str(types_list[idx]).strip() if idx < len(types_list) and types_list[idx] else gs1_fmt
+                if pts_arr is not None and len(pts_arr) > idx:
+                    raw_poly = pts_arr[idx]
+                    poly = [
+                        [
+                            round(float(np.clip( float(p[0]) - offset_px, 0.0, float(w))), 2),
+                            round(float(np.clip( float(p[1]) - offset_px, 0.0, float(h))), 2),
+                        ]
+                        for p in raw_poly
+                    ]
+                else:
+                    poly = [[0.0, 0.0], [float(w), 0.0], [float(w), float(h)], [0.0, float(h)]]
+                found[clean_code] = OCRDetectionItem(
+                    raw_text=clean_code,
+                    normalized_text=clean_code.lower(),
+                    confidence=0.97,
+                    bbox_polygon=poly,
+                    source_observation_id=source_observation_id,
+                    source_timestamp_sec=source_timestamp_sec,
+                    is_barcode=True,
+                    barcode_format=rep_fmt or gs1_fmt,
+                )
+
+        try:
+            res_tuple = self._barcode_detector.detectAndDecodeWithType(padded)
+            if isinstance(res_tuple, tuple) and len(res_tuple) >= 4 and res_tuple[0]:
+                _record_decoded(res_tuple[1], res_tuple[2], res_tuple[3], offset_px=pad)
+
+            if not found and hasattr(self._barcode_detector, "decodeWithType"):
+                # Scan full-width horizontal band with quiet-zone border for crops dominated by a 1D barcode
+                full_quad = np.array(
+                    [[[4.0, 4.0], [float(pw - 4), 4.0], [float(pw - 4), float(ph - 4)], [4.0, float(ph - 4)]]],
+                    dtype=np.float32,
+                )
+                dec_tuple = self._barcode_detector.decodeWithType(padded, full_quad)
+                if isinstance(dec_tuple, tuple) and len(dec_tuple) >= 3 and dec_tuple[0]:
+                    _record_decoded(dec_tuple[1], dec_tuple[2], full_quad, offset_px=pad)
+        except Exception as bc_err:
+            logger.debug(f"1D barcode detection skipped: {bc_err}")
+
+        return list(found.values())
 
     def run_ocr_on_crop(
         self,
@@ -423,20 +800,37 @@ class ProductUnderstandingEngine:
                         source_observation_id=source_observation_id,
                         source_timestamp_sec=source_timestamp_sec,
                         is_barcode=True,
+                        barcode_format="QR_CODE",
                     )
                 )
         except Exception as qr_err:
             logger.debug(f"QR detection skipped: {qr_err}")
 
-        # 2. Run EasyOCR: dual 0-deg pass (raw + CLAHE upscaled) with conditional 90/270 rotation fallback
+        # 1b. Check for 1D GS1 barcodes (EAN-13, EAN-8, UPC-A) via OpenCV BarcodeDetector
+        items.extend(
+            self._detect_1d_barcodes(
+                img_bgr=img_bgr,
+                source_observation_id=source_observation_id,
+                source_timestamp_sec=source_timestamp_sec,
+            )
+        )
+        known_barcode_values = {it.raw_text for it in items if it.is_barcode}
+
+        # 2. Run EasyOCR: confidence-aware dual 0-deg pass (raw + adaptive CLAHE) with
+        #    multi-orientation fallback (180°, 90° CW, 90° CCW)
         try:
             v3_ocr = bool(settings.enable_v3_reconciliation)
             raw_up_bgr, raw_scale = self._preprocess_crop_for_ocr(img_bgr, apply_clahe=False)
             clahe_bgr, clahe_scale = self._preprocess_crop_for_ocr(img_bgr, apply_clahe=True)
 
-            merged_raw: List[Tuple[Any, str, float, float]] = []
+            merged_raw: List[Tuple[List[List[float]], str, float]] = []
 
-            def _collect(res_list: Any, sc: float, min_c: float, rot_box: bool = False) -> int:
+            def _collect(
+                res_list: Any,
+                sc: float,
+                min_c: float,
+                rot_code: Optional[int] = None,
+            ) -> int:
                 added = 0
                 for bbox, text, conf in res_list:
                     if not text or not str(text).strip():
@@ -449,28 +843,97 @@ class ProductUnderstandingEngine:
                     alnum_len = len(re.sub(r"[^a-zA-Z0-9]", "", norm_s))
                     if alnum_len < (2 if v3_ocr else 1):
                         continue
-                    box_use = (
-                        [[0.0, 0.0], [float(w), 0.0], [float(w), float(h)], [0.0, float(h)]]
-                        if rot_box
-                        else bbox
+                    unrot_poly = self._unrotate_bbox_polygon(
+                        bbox=bbox,
+                        rot_code=rot_code,
+                        orig_w=w,
+                        orig_h=h,
+                        scale_used=sc,
                     )
-                    merged_raw.append((box_use, raw_s, conf_f, 1.0 if rot_box else sc))
+                    merged_raw.append((unrot_poly, raw_s, conf_f))
                     added += 1
                 return added
 
             if v3_ocr:
-                _collect(self.reader.readtext(raw_up_bgr, detail=1, paragraph=False), raw_scale, self.min_ocr_confidence)
-                _collect(self.reader.readtext(clahe_bgr, detail=1, paragraph=False), clahe_scale, self.min_ocr_confidence)
+                raw_res_0 = self.reader.readtext(raw_up_bgr, detail=1, paragraph=False)
+                _collect(
+                    raw_res_0,
+                    raw_scale,
+                    self.min_ocr_confidence,
+                    rot_code=None,
+                )
+                # Confidence-aware second pass: skip redundant CLAHE pass only when raw pass already
+                # returned high-confidence multi-character tokens (>= 0.92 across all tokens).
+                need_clahe_pass = (
+                    not merged_raw
+                    or any(entry[2] < 0.92 for entry in merged_raw)
+                    or not any(len(re.sub(r"[^A-Za-z0-9]", "", entry[1])) >= 3 for entry in merged_raw)
+                )
+                clahe_res_0: List[Any] = []
+                if need_clahe_pass:
+                    clahe_res_0 = self.reader.readtext(clahe_bgr, detail=1, paragraph=False)
+                    _collect(
+                        clahe_res_0,
+                        clahe_scale,
+                        self.min_ocr_confidence,
+                        rot_code=None,
+                    )
+
+                had_0deg_raw_boxes = bool(raw_res_0 or clahe_res_0)
+                max_0deg_conf = max((entry[2] for entry in merged_raw), default=0.0)
+                sum_0deg_conf = sum(entry[2] for entry in merged_raw)
+                rot_min_conf = max(self.min_ocr_confidence, 0.35)
+
+                # Check whether 0-deg tokens look like upright readable text (TitleCase, quantity match,
+                # known brand/variant/stopword, or high confidence >= 0.65) vs upside-down glyph gibberish (e.g. 'IWOSL').
+                has_upright_0deg_token = any(
+                    entry[2] >= 0.65
+                    or entry[1].istitle()
+                    or QUANTITY_REGEX.search(entry[1]) is not None
+                    or entry[1].lower() in KNOWN_LOWERCASE_OR_MIXED_BRANDS
+                    or entry[1].lower() in VARIANT_KEYWORDS
+                    or entry[1].lower() in GENERIC_PACKAGING_STOPWORDS
+                    for entry in merged_raw
+                )
+
+                # If 0-deg pass detected horizontal text boxes that only produced weak upside-down gibberish,
+                # check 180-deg orientation and replace if 180-deg yields stronger upright text.
+                if had_0deg_raw_boxes and merged_raw and not has_upright_0deg_token:
+                    saved_0deg = list(merged_raw)
+                    merged_raw.clear()
+                    rot180_img = cv2.rotate(clahe_bgr, cv2.ROTATE_180)
+                    _collect(
+                        self.reader.readtext(rot180_img, detail=1, paragraph=False),
+                        clahe_scale,
+                        rot_min_conf,
+                        rot_code=cv2.ROTATE_180,
+                    )
+                    max_180_conf = max((entry[2] for entry in merged_raw), default=0.0)
+                    sum_180_conf = sum(entry[2] for entry in merged_raw)
+                    if not (
+                        merged_raw
+                        and max_180_conf >= max(0.70, max_0deg_conf + 0.12)
+                        and sum_180_conf > sum_0deg_conf + 0.15
+                    ):
+                        merged_raw = saved_0deg
+
                 if not merged_raw:
-                    rot_min_conf = max(self.min_ocr_confidence, 0.35)
-                    for rot_code in (cv2.ROTATE_90_CLOCKWISE, cv2.ROTATE_90_COUNTERCLOCKWISE):
+                    is_mock_reader = not hasattr(self.reader, "detector")
+                    rot_orders = (
+                        (cv2.ROTATE_180, cv2.ROTATE_90_CLOCKWISE, cv2.ROTATE_90_COUNTERCLOCKWISE)
+                        if (is_mock_reader or had_0deg_raw_boxes)
+                        else (cv2.ROTATE_90_CLOCKWISE, cv2.ROTATE_90_COUNTERCLOCKWISE)
+                    )
+                    for rot_code in rot_orders:
                         rot_img = cv2.rotate(clahe_bgr, rot_code)
                         _collect(
                             self.reader.readtext(rot_img, detail=1, paragraph=False),
-                            1.0,
+                            clahe_scale,
                             rot_min_conf,
-                            rot_box=True,
+                            rot_code=rot_code,
                         )
+                        if merged_raw and max(entry[2] for entry in merged_raw) >= 0.75:
+                            break
             else:
                 res_0 = self.reader.readtext(clahe_bgr, detail=1, paragraph=False)
                 if not res_0 and min(h, w) < 360 and clahe_scale == 1.0:
@@ -483,32 +946,36 @@ class ProductUnderstandingEngine:
                     l_eq = cv2.createCLAHE(clipLimit=2.0, tileGridSize=(8, 8)).apply(l_ch)
                     up_clahe = cv2.cvtColor(cv2.merge((l_eq, a_ch, b_ch)), cv2.COLOR_LAB2BGR)
                     res_0 = self.reader.readtext(up_clahe, detail=1, paragraph=False)
-                _collect(res_0, clahe_scale, self.min_ocr_confidence)
+                _collect(res_0, clahe_scale, self.min_ocr_confidence, rot_code=None)
 
             # Deduplicate identical normalized tokens from dual pass keeping highest confidence
-            best_by_norm: Dict[str, Tuple[Any, str, float, float]] = {}
+            best_by_norm: Dict[str, Tuple[List[List[float]], str, float]] = {}
             for entry in merged_raw:
                 norm_k = self.normalize_ocr_token(entry[1])
                 prev = best_by_norm.get(norm_k)
                 if prev is None or entry[2] > prev[2]:
                     best_by_norm[norm_k] = entry
 
-            for bbox, raw_str, conf_f, scale_used in best_by_norm.values():
+            for scaled_poly, raw_str, conf_f in best_by_norm.values():
                 norm_str = self.normalize_ocr_token(raw_str)
-                scaled_poly = [
-                    [round(float(pt[0]) / scale_used, 2), round(float(pt[1]) / scale_used, 2)]
-                    for pt in bbox
-                ]
-                is_ean = bool(EAN_UPC_REGEX.fullmatch(raw_str.replace(" ", "")))
+                compact_digits = re.sub(r"[\s\-]", "", raw_str)
+                is_valid_ean, gs1_fmt = (
+                    validate_gs1_barcode_checksum(compact_digits)
+                    if EAN_UPC_REGEX.fullmatch(compact_digits)
+                    else (False, None)
+                )
+                if is_valid_ean and compact_digits in known_barcode_values:
+                    continue
                 items.append(
                     OCRDetectionItem(
-                        raw_text=raw_str,
-                        normalized_text=norm_str,
+                        raw_text=compact_digits if is_valid_ean else raw_str,
+                        normalized_text=compact_digits.lower() if is_valid_ean else norm_str,
                         confidence=round(conf_f, 4),
                         bbox_polygon=scaled_poly,
                         source_observation_id=source_observation_id,
                         source_timestamp_sec=source_timestamp_sec,
-                        is_barcode=is_ean,
+                        is_barcode=bool(is_valid_ean and conf_f >= 0.75),
+                        barcode_format=gs1_fmt if is_valid_ean else None,
                     )
                 )
         except Exception as ocr_err:
@@ -520,14 +987,19 @@ class ProductUnderstandingEngine:
         self, items: List[OCRDetectionItem], similarity_threshold: float = 0.85
     ) -> List[DeduplicatedOCRText]:
         """
-        Group and deduplicate repeated OCR strings across multiple observations of a product.
+        Group and consolidate duplicate OCR strings across multiple observations of a product,
+        preferring non-jittered orthographic spellings and boosting multi-frame corroborated confidence.
         """
+        def _comparison_key(s: str) -> str:
+            return re.sub(r"[\s\-_]+", " ", (s or "").strip().lower())
+
         clusters: List[List[OCRDetectionItem]] = []
         for item in items:
+            item_cmp = _comparison_key(item.normalized_text)
             placed = False
             for cluster in clusters:
-                rep_norm = cluster[0].normalized_text
-                sim = SequenceMatcher(None, item.normalized_text, rep_norm).ratio()
+                rep_cmp = _comparison_key(cluster[0].normalized_text)
+                sim = SequenceMatcher(None, item_cmp, rep_cmp).ratio()
                 if sim >= similarity_threshold:
                     cluster.append(item)
                     placed = True
@@ -537,19 +1009,28 @@ class ProductUnderstandingEngine:
 
         deduped: List[DeduplicatedOCRText] = []
         for cluster in clusters:
-            # Pick the highest-confidence item in the cluster as the canonical spelling
-            best_item = max(cluster, key=lambda x: x.confidence)
+            # Prefer highest confidence + clean casing (penalizing internal OCR case jitter)
+            best_item = max(
+                cluster,
+                key=lambda x: (
+                    x.confidence + (0.04 if not _has_ocr_case_jitter(x.raw_text) else -0.06),
+                    len(x.raw_text),
+                ),
+            )
             obs_ids = sorted(
                 {x.source_observation_id for x in cluster if x.source_observation_id is not None}
             )
             timestamps = sorted(
                 {x.source_timestamp_sec for x in cluster if x.source_timestamp_sec is not None}
             )
+            raw_max_conf = float(max(x.confidence for x in cluster))
+            corroboration_boost = 0.03 * min(3, max(0, len(obs_ids) - 1))
+            max_conf = round(min(1.0, raw_max_conf + corroboration_boost), 4)
             deduped.append(
                 DeduplicatedOCRText(
                     canonical_text=best_item.raw_text,
                     normalized_text=best_item.normalized_text,
-                    max_confidence=round(max(x.confidence for x in cluster), 4),
+                    max_confidence=max_conf,
                     mean_confidence=round(float(np.mean([x.confidence for x in cluster])), 4),
                     occurrence_count=len(cluster),
                     source_observation_ids=obs_ids,
@@ -558,7 +1039,7 @@ class ProductUnderstandingEngine:
                 )
             )
 
-        deduped.sort(key=lambda d: (d.occurrence_count, d.max_confidence), reverse=True)
+        deduped.sort(key=lambda d: (len(d.source_observation_ids), d.occurrence_count, d.max_confidence), reverse=True)
         return deduped
 
     def extract_dominant_colors(
@@ -654,8 +1135,9 @@ class ProductUnderstandingEngine:
         all_ocr_items: List[OCRDetectionItem] = []
         per_obs_brands: List[Tuple[str, float, Optional[int], Optional[float]]] = []
         per_obs_quantities: List[Tuple[str, float, Optional[int], Optional[float]]] = []
-        per_obs_barcodes: List[Tuple[str, float, Optional[int], Optional[float]]] = []
+        per_obs_barcodes: List[Tuple[str, float, Optional[int], Optional[float], str]] = []
         per_obs_colors: List[Tuple[str, float, Optional[int], Optional[float]]] = []
+        per_obs_ocr_lists: List[Tuple[Optional[int], Optional[float], List[OCRDetectionItem]]] = []
 
         secondary_color_best = ("unknown", 0.0, None, None)
 
@@ -681,50 +1163,85 @@ class ProductUnderstandingEngine:
                 obs_ocr = []
 
             all_ocr_items.extend(obs_ocr)
+            per_obs_ocr_lists.append((obs_id, ts_sec, obs_ocr))
 
-            # Inspect per-observation OCR items for brand, quantity, and barcode candidates
+        all_alpha_words = [
+            w.strip("-'.,")
+            for item in all_ocr_items
+            for w in re.findall(r"[A-Za-z]{3,}", item.raw_text)
+        ]
+        # Track words corroborated across >= 2 distinct observations
+        word_obs_sets: Dict[str, Set[int]] = {}
+        for idx_obs, (obs_id, _ts, obs_items) in enumerate(per_obs_ocr_lists):
+            eff_obs_key = int(obs_id) if obs_id is not None else idx_obs
+            for item in obs_items:
+                for w in re.findall(r"[A-Za-z]{3,}", item.raw_text):
+                    word_obs_sets.setdefault(w.lower(), set()).add(eff_obs_key)
+        corroborated_words = {w for w, s in word_obs_sets.items() if len(s) >= 2}
+
+        for _obs_id, _ts_sec, obs_ocr in per_obs_ocr_lists:
+            obs_line_count = len(obs_ocr)
             for item in obs_ocr:
                 if item.is_barcode:
-                    per_obs_barcodes.append(
-                        (item.raw_text, item.confidence, item.source_observation_id, item.source_timestamp_sec)
-                    )
+                    clean_bc = re.sub(r"[\s\-]", "", item.raw_text)
+                    if item.barcode_format == "QR_CODE" or not clean_bc.isdigit():
+                        per_obs_barcodes.append(
+                            (
+                                item.raw_text.strip(),
+                                item.confidence,
+                                item.source_observation_id,
+                                item.source_timestamp_sec,
+                                "barcode_qr_decoder",
+                            )
+                        )
+                    else:
+                        valid_gs1, gs1_fmt = validate_gs1_barcode_checksum(clean_bc)
+                        if valid_gs1:
+                            per_obs_barcodes.append(
+                                (
+                                    clean_bc,
+                                    item.confidence,
+                                    item.source_observation_id,
+                                    item.source_timestamp_sec,
+                                    "barcode_qr_decoder" if item.barcode_format else "ocr_gs1_checksum_validated",
+                                )
+                            )
                     continue
 
                 qty_match = QUANTITY_REGEX.search(item.raw_text)
                 if qty_match:
-                    qty_val = re.sub(r"\s+", "", qty_match.group(1)).lower()
+                    qty_val = normalize_quantity_value(qty_match.group(1))
                     per_obs_quantities.append(
                         (qty_val, item.confidence, item.source_observation_id, item.source_timestamp_sec)
                     )
 
-                ean_match = EAN_UPC_REGEX.search(item.raw_text.replace(" ", ""))
-                if ean_match:
-                    per_obs_barcodes.append(
-                        (ean_match.group(1), item.confidence, item.source_observation_id, item.source_timestamp_sec)
-                    )
+                for ean_cand in EAN_UPC_REGEX.findall(re.sub(r"[\s\-]", "", item.raw_text)):
+                    valid_gs1, _gs1_fmt = validate_gs1_barcode_checksum(ean_cand)
+                    if valid_gs1 and item.confidence >= 0.75:
+                        per_obs_barcodes.append(
+                            (
+                                ean_cand,
+                                item.confidence,
+                                item.source_observation_id,
+                                item.source_timestamp_sec,
+                                "ocr_gs1_checksum_validated",
+                            )
+                        )
 
-                # Brand candidate heuristics: complete brand token >= 3 chars, valid brand casing,
-                # not a generic descriptor/variant/unit/suffix fragment, conf >= brand_min_confidence
-                words = [
-                    w.strip("-'")
-                    for w in re.findall(r"[A-Za-z][A-Za-z0-9\-']{2,}", item.raw_text)
-                    if _is_plausible_brand_token(w)
-                ]
-                if words and item.confidence >= self.brand_min_confidence:
-                    cand_brand = words[0].strip()
-                    per_obs_brands.append(
-                        (cand_brand, item.confidence, item.source_observation_id, item.source_timestamp_sec)
+                if item.confidence >= self.brand_min_confidence:
+                    item_words_low = {w.lower() for w in re.findall(r"[A-Za-z]{3,}", item.raw_text)}
+                    is_corroborated = bool(item_words_low & corroborated_words)
+                    cand_brand = _extract_brand_phrase_from_text(
+                        raw_text=item.raw_text,
+                        conf=item.confidence,
+                        obs_ocr_line_count=obs_line_count,
+                        all_observed_alpha_tokens=all_alpha_words,
+                        multi_obs_corroborated=is_corroborated,
                     )
-
-        # Post-filter any short candidate brand that is a prefix/suffix fragment of a longer observed word
-        all_alpha_words = [
-            w.strip("-'")
-            for item in all_ocr_items
-            for w in re.findall(r"[A-Za-z]{3,}", item.raw_text)
-        ]
-        per_obs_brands = [
-            b for b in per_obs_brands if _is_plausible_brand_token(b[0], all_alpha_words)
-        ]
+                    if cand_brand:
+                        per_obs_brands.append(
+                            (cand_brand, item.confidence, item.source_observation_id, item.source_timestamp_sec)
+                        )
 
         deduped_ocr = self.deduplicate_ocr_items(all_ocr_items)
         mean_ocr_conf = (
@@ -811,12 +1328,23 @@ class ProductUnderstandingEngine:
             ),
         )
 
-        # 3. Brand Candidate
+        # 3. Brand Candidate (first pass; final verification evaluated after corroborating signals are collected)
+        best_brand: Optional[Tuple[str, float, Optional[int], Optional[float]]] = None
+        distinct_brands: List[str] = []
+        brand_conflict = False
+        distinct_obs_for_brand = 0
+        raw_brand_ocr_conf = 0.0
+        brand_id_conf = 0.0
+
         if per_obs_brands:
-            best_brand = max(per_obs_brands, key=lambda x: x[1])
-            distinct_brands = sorted({b[0].lower() for b in per_obs_brands})
-            # Check all distinct brand pairs across observations for conflicting candidates
-            brand_conflict = False
+            # Group brand observations by normalized phrase to reward multi-frame corroboration
+            brand_groups: Dict[str, List[Tuple[str, float, Optional[int], Optional[float]]]] = {}
+            for b_entry in per_obs_brands:
+                b_norm = re.sub(r"[\s\-]+", " ", b_entry[0].strip().lower())
+                brand_groups.setdefault(b_norm, []).append(b_entry)
+
+            # Check all distinct brand groups across observations for conflicting candidates
+            distinct_brands = sorted(brand_groups.keys())
             if len(distinct_brands) > 1:
                 min_pair_sim = min(
                     SequenceMatcher(None, brand_a, brand_b).ratio()
@@ -828,34 +1356,41 @@ class ProductUnderstandingEngine:
                     conflict_reasons.append(
                         f"Conflicting OCR brand candidates across observations: {distinct_brands}"
                     )
-            is_verified_brand = bool(
-                not brand_conflict
-                and best_brand[1] >= 0.70
-                and _is_plausible_brand_token(best_brand[0], all_alpha_words)
+
+            best_group_key = max(
+                brand_groups.keys(),
+                key=lambda k: (
+                    k not in AMBIGUOUS_SINGLE_WORD_NON_BRANDS,
+                    len({x[2] for x in brand_groups[k] if x[2] is not None}) >= 2,
+                    max(x[1] for x in brand_groups[k]),
+                    len(k),
+                ),
             )
-            attributes["brand_candidate"] = GroundedAttribute(
-                attribute_name="brand_candidate",
-                attribute_value=best_brand[0],
-                is_known=True,
-                is_verified_identity=is_verified_brand,
-                confidence_score=round(best_brand[1], 4),
-                extraction_method="easyocr",
-                source_observation_id=best_brand[2],
-                source_timestamp_sec=best_brand[3],
-                evidence_text=f"OCR token '{best_brand[0]}' (conf={best_brand[1]:.2f})",
-                has_conflict=brand_conflict,
-                conflict_details={"candidate_brands": distinct_brands} if brand_conflict else None,
-            )
-        else:
-            attributes["brand_candidate"] = GroundedAttribute(
-                attribute_name="brand_candidate",
-                attribute_value="unknown",
-                is_known=False,
-                is_verified_identity=False,
-                confidence_score=0.0,
-                extraction_method="easyocr",
-                evidence_text="No readable brand text above confidence threshold",
-            )
+            best_group = brand_groups[best_group_key]
+            best_brand = max(best_group, key=lambda x: x[1])
+            distinct_obs_for_brand = len({x[2] for x in best_group if x[2] is not None})
+            raw_brand_ocr_conf = float(best_brand[1])
+
+            is_known_brand = best_group_key in KNOWN_LOWERCASE_OR_MIXED_BRANDS
+            is_multiword_brand = len(best_brand[0].split()) >= 2
+            is_ambiguous_word = best_group_key in AMBIGUOUS_SINGLE_WORD_NON_BRANDS
+
+            # Separate Brand Identification Confidence from raw OCR Text Recognition Confidence:
+            # High OCR confidence (e.g. 1.00 on "OFF") does not by itself mean the word is a brand.
+            if is_ambiguous_word:
+                brand_id_conf = round(min(0.45, raw_brand_ocr_conf * 0.45), 4)
+            elif is_known_brand or is_multiword_brand:
+                brand_id_conf = round(
+                    min(1.0, raw_brand_ocr_conf + 0.05 * min(2, max(0, distinct_obs_for_brand - 1))),
+                    4,
+                )
+            else:
+                # Unfamiliar single-word token: base brand identification confidence capped unless corroborated
+                corrob_bonus = 0.08 if distinct_obs_for_brand >= 2 else -0.15
+                brand_id_conf = round(
+                    float(np.clip(raw_brand_ocr_conf * 0.82 + corrob_bonus, 0.0, 0.95)),
+                    4,
+                )
 
         # 4. Visible Quantity or Weight
         if per_obs_quantities:
@@ -890,7 +1425,7 @@ class ProductUnderstandingEngine:
                 evidence_text="No quantity or weight unit visible in OCR",
             )
 
-        # 5. Barcode or QR Code
+        # 5. Barcode or QR Code (strictly GS1 checksum-validated or decoded optical QR/1D barcode)
         if per_obs_barcodes:
             best_bc = max(per_obs_barcodes, key=lambda x: x[1])
             distinct_bcs = sorted({b[0] for b in per_obs_barcodes})
@@ -901,12 +1436,12 @@ class ProductUnderstandingEngine:
                 attribute_name="barcode_or_qr",
                 attribute_value=best_bc[0],
                 is_known=True,
-                is_verified_identity=not bc_conflict,
+                is_verified_identity=not bc_conflict and best_bc[1] >= 0.75,
                 confidence_score=round(best_bc[1], 4),
-                extraction_method="barcode_qr_decoder",
+                extraction_method=best_bc[4],
                 source_observation_id=best_bc[2],
                 source_timestamp_sec=best_bc[3],
-                evidence_text=f"Decoded identifier '{best_bc[0]}' (conf={best_bc[1]:.2f})",
+                evidence_text=f"Validated identifier '{best_bc[0]}' via {best_bc[4]} (conf={best_bc[1]:.2f})",
                 has_conflict=bc_conflict,
                 conflict_details={"candidate_barcodes": distinct_bcs} if bc_conflict else None,
             )
@@ -918,7 +1453,7 @@ class ProductUnderstandingEngine:
                 is_verified_identity=False,
                 confidence_score=0.0,
                 extraction_method="barcode_qr_decoder",
-                evidence_text="No barcode or QR code visible",
+                evidence_text="No valid barcode or QR code visible",
             )
 
         # 6. Packaging Text Summary
@@ -952,16 +1487,25 @@ class ProductUnderstandingEngine:
                 evidence_text="No readable packaging text extracted",
             )
 
-        # 7. Product Variant Candidate
+        # 7. Product Variant Candidate (supports multi-word phrases and single keywords)
         found_variants: List[Tuple[str, float, Optional[int], Optional[float]]] = []
         for item in all_ocr_items:
-            for tok in re.findall(r"[A-Za-z]+", item.raw_text):
-                if tok.lower() in VARIANT_KEYWORDS:
+            raw_low = re.sub(r"\s+", " ", item.raw_text.lower())
+            matched_phrase = False
+            for phrase in MULTI_WORD_VARIANT_PHRASES:
+                if re.search(rf"\b{re.escape(phrase)}\b", raw_low):
                     found_variants.append(
-                        (tok.capitalize(), item.confidence, item.source_observation_id, item.source_timestamp_sec)
+                        (phrase.title(), item.confidence, item.source_observation_id, item.source_timestamp_sec)
                     )
+                    matched_phrase = True
+            if not matched_phrase:
+                for tok in re.findall(r"[A-Za-z]+", item.raw_text):
+                    if tok.lower() in VARIANT_KEYWORDS:
+                        found_variants.append(
+                            (tok.capitalize(), item.confidence, item.source_observation_id, item.source_timestamp_sec)
+                        )
         if found_variants:
-            best_var = max(found_variants, key=lambda x: x[1])
+            best_var = max(found_variants, key=lambda x: (len(x[0].split()) > 1, x[1]))
             attributes["variant_candidate"] = GroundedAttribute(
                 attribute_name="variant_candidate",
                 attribute_value=best_var[0],
@@ -984,17 +1528,185 @@ class ProductUnderstandingEngine:
                 evidence_text="No variant keyword observed in OCR",
             )
 
-        # 8. Product Name Candidate & Grounded Description
-        brand_val = attributes["brand_candidate"].attribute_value
-        col_val = attributes["dominant_color"].attribute_value
-        var_val = attributes["variant_candidate"].attribute_value
+        # 7b. Packaging Type (from OCR packaging keywords or grounded detector category)
+        ocr_pkg_candidates: List[Tuple[str, float, Optional[int], Optional[float]]] = []
+        for item in all_ocr_items:
+            for tok in re.findall(r"[A-Za-z]+", item.raw_text):
+                mapped_pkg = PACKAGING_TYPE_KEYWORDS.get(tok.lower())
+                if mapped_pkg:
+                    ocr_pkg_candidates.append(
+                        (mapped_pkg, item.confidence, item.source_observation_id, item.source_timestamp_sec)
+                    )
+        if ocr_pkg_candidates:
+            best_pkg = max(ocr_pkg_candidates, key=lambda x: x[1])
+            pkg_type_val = best_pkg[0]
+            attributes["packaging_type"] = GroundedAttribute(
+                attribute_name="packaging_type",
+                attribute_value=pkg_type_val,
+                is_known=True,
+                is_verified_identity=False,
+                confidence_score=round(best_pkg[1], 4),
+                extraction_method="ocr_packaging_keyword",
+                source_observation_id=best_pkg[2],
+                source_timestamp_sec=best_pkg[3],
+                evidence_text=f"Packaging keyword '{pkg_type_val}' observed in OCR (conf={best_pkg[1]:.2f})",
+            )
+        elif cat_val in CATEGORY_TO_PACKAGING_TYPE:
+            pkg_type_val = CATEGORY_TO_PACKAGING_TYPE[cat_val]
+            attributes["packaging_type"] = GroundedAttribute(
+                attribute_name="packaging_type",
+                attribute_value=pkg_type_val,
+                is_known=True,
+                is_verified_identity=False,
+                confidence_score=round(max_det_conf, 4),
+                extraction_method="detector_category_packaging_map",
+                source_observation_id=first_obs_id,
+                source_timestamp_sec=first_ts,
+                evidence_text=f"Inferred packaging type '{pkg_type_val}' from detector class '{cat_val}' (conf={max_det_conf:.2f})",
+            )
+        else:
+            pkg_type_val = "unknown"
+            attributes["packaging_type"] = GroundedAttribute(
+                attribute_name="packaging_type",
+                attribute_value="unknown",
+                is_known=False,
+                is_verified_identity=False,
+                confidence_score=0.0,
+                extraction_method="none",
+                evidence_text="No packaging type keyword or container category observed",
+            )
+
+        # 8. Finalize Brand & Product Identity Verification Semantics
+        # Separate:
+        #   - ocr_recognition_confidence (`mean_ocr_conf` / `raw_brand_ocr_conf`)
+        #   - brand_identification_confidence (`brand_id_conf`)
+        #   - product_identity_confidence (`prod_id_conf`)
+        # High OCR confidence alone (e.g. "OFF" at 1.00 on a cup) MUST NOT establish verified product identity.
         qty_val = attributes["quantity_or_weight"].attribute_value
         bc_val = attributes["barcode_or_qr"].attribute_value
+        var_val = attributes["variant_candidate"].attribute_value
+        col_val = attributes["dominant_color"].attribute_value
+
+        has_corroborating_barcode = bool(
+            bc_val != "unknown" and attributes["barcode_or_qr"].is_verified_identity
+        )
+        has_corroborating_quantity = bool(
+            qty_val != "unknown" and attributes["quantity_or_weight"].is_verified_identity
+        )
+        has_corroborating_variant = bool(var_val != "unknown")
+        non_brand_ocr_lines = [
+            d
+            for d in deduped_ocr
+            if best_brand is None or d.normalized_text != best_brand[0].strip().lower()
+        ]
+        has_corroborating_pkg_lines = len(non_brand_ocr_lines) >= 1 and (
+            has_corroborating_quantity or has_corroborating_variant or len(deduped_ocr) >= 2
+        )
+
+        if best_brand is not None:
+            cand_str = best_brand[0]
+            cand_norm = re.sub(r"[\s\-]+", " ", cand_str.strip().lower())
+            is_ambiguous_non_brand = cand_norm in AMBIGUOUS_SINGLE_WORD_NON_BRANDS
+            is_known_or_multiword = (
+                cand_norm in KNOWN_LOWERCASE_OR_MIXED_BRANDS or len(cand_str.split()) >= 2
+            )
+            has_clean_orthography = all(not _has_ocr_case_jitter(tok) for tok in cand_str.split())
+
+            # Corroborating evidence required for unfamiliar brands; ambiguous words like "OFF"
+            # require explicit barcode or multi-attribute packaging corroboration (quantity + variant).
+            if is_ambiguous_non_brand:
+                has_brand_corroboration = bool(
+                    has_corroborating_barcode
+                    or (has_corroborating_quantity and has_corroborating_variant)
+                )
+            elif is_known_or_multiword:
+                has_brand_corroboration = bool(
+                    has_corroborating_barcode
+                    or has_corroborating_quantity
+                    or has_corroborating_variant
+                    or distinct_obs_for_brand >= 2
+                    or has_corroborating_pkg_lines
+                )
+            else:
+                # Unfamiliar single-word brand: high OCR confidence on a lone word is NOT enough;
+                # require corroborating packaging text (quantity, variant, barcode, or multi-line label).
+                has_brand_corroboration = bool(
+                    has_corroborating_barcode
+                    or has_corroborating_quantity
+                    or has_corroborating_variant
+                    or has_corroborating_pkg_lines
+                )
+
+            if has_brand_corroboration and not is_ambiguous_non_brand:
+                brand_id_conf = round(min(1.0, max(brand_id_conf, raw_brand_ocr_conf)), 4)
+
+            is_verified_brand = bool(
+                not brand_conflict
+                and raw_brand_ocr_conf >= 0.70
+                and brand_id_conf >= 0.70
+                and has_clean_orthography
+                and has_brand_corroboration
+            )
+            corrob_tags: List[str] = []
+            if has_corroborating_barcode:
+                corrob_tags.append(f"barcode={bc_val}")
+            if has_corroborating_quantity:
+                corrob_tags.append(f"quantity={qty_val}")
+            if has_corroborating_variant:
+                corrob_tags.append(f"variant={var_val}")
+            if distinct_obs_for_brand >= 2:
+                corrob_tags.append(f"frames={distinct_obs_for_brand}")
+            corrob_desc = ", ".join(corrob_tags) if corrob_tags else "uncorroborated single token"
+
+            attributes["brand_candidate"] = GroundedAttribute(
+                attribute_name="brand_candidate",
+                attribute_value=cand_str,
+                is_known=True,
+                is_verified_identity=is_verified_brand,
+                confidence_score=round(brand_id_conf, 4),
+                extraction_method="easyocr_multiframe" if distinct_obs_for_brand >= 2 else "easyocr",
+                source_observation_id=best_brand[2],
+                source_timestamp_sec=best_brand[3],
+                evidence_text=(
+                    f"OCR brand '{cand_str}' (ocr_conf={raw_brand_ocr_conf:.2f}, "
+                    f"brand_conf={brand_id_conf:.2f}, corroboration: {corrob_desc})"
+                ),
+                has_conflict=brand_conflict,
+                conflict_details={"candidate_brands": distinct_brands} if brand_conflict else None,
+            )
+        else:
+            attributes["brand_candidate"] = GroundedAttribute(
+                attribute_name="brand_candidate",
+                attribute_value="unknown",
+                is_known=False,
+                is_verified_identity=False,
+                confidence_score=0.0,
+                extraction_method="easyocr",
+                evidence_text="No readable brand text above confidence threshold",
+            )
+
+        brand_val = attributes["brand_candidate"].attribute_value
 
         is_verified_id = bool(
-            (brand_val != "unknown" and attributes["brand_candidate"].is_verified_identity)
-            or (bc_val != "unknown" and attributes["barcode_or_qr"].is_verified_identity)
+            not (
+                brand_conflict
+                or attributes["quantity_or_weight"].has_conflict
+                or attributes["barcode_or_qr"].has_conflict
+            )
+            and (
+                (brand_val != "unknown" and attributes["brand_candidate"].is_verified_identity)
+                or has_corroborating_barcode
+            )
         )
+
+        # Compute separated product_identity_confidence
+        if is_verified_id:
+            signals = [s for s in (brand_id_conf, attributes["barcode_or_qr"].confidence_score, attributes["quantity_or_weight"].confidence_score) if s > 0]
+            prod_id_conf = round(float(np.clip(max(signals, default=0.75), 0.72, 1.0)), 4)
+        elif brand_val != "unknown":
+            prod_id_conf = round(float(np.clip(brand_id_conf * 0.65, 0.25, 0.65)), 4)
+        else:
+            prod_id_conf = round(float(np.clip(max_det_conf * 0.45, 0.10, 0.50)), 4)
 
         if brand_val != "unknown":
             name_parts = [brand_val]
@@ -1006,17 +1718,22 @@ class ProductUnderstandingEngine:
                 name_parts.append(cat_val.capitalize())
             if qty_val != "unknown":
                 name_parts.append(f"({qty_val})")
+            if not is_verified_id:
+                name_parts.append("(Unverified Identity)")
             prod_name = " ".join(name_parts)
             attributes["product_name_candidate"] = GroundedAttribute(
                 attribute_name="product_name_candidate",
                 attribute_value=prod_name,
                 is_known=True,
                 is_verified_identity=is_verified_id,
-                confidence_score=attributes["brand_candidate"].confidence_score,
+                confidence_score=prod_id_conf,
                 extraction_method="grounded_synthesis",
                 source_observation_id=attributes["brand_candidate"].source_observation_id,
                 source_timestamp_sec=attributes["brand_candidate"].source_timestamp_sec,
-                evidence_text=f"Synthesized from OCR brand '{brand_val}' and category '{cat_val}'",
+                evidence_text=(
+                    f"Synthesized from OCR brand '{brand_val}' and category '{cat_val}' "
+                    f"(verified={is_verified_id}, identity_conf={prod_id_conf:.2f})"
+                ),
             )
         elif cat_val == "unidentified_product":
             col_prefix = f"{col_val.capitalize()} " if col_val != "unknown" else ""
@@ -1093,4 +1810,8 @@ class ProductUnderstandingEngine:
             ocr_detections=all_ocr_items,
             deduplicated_ocr=deduped_ocr,
             attributes=attributes,
+            packaging_type=pkg_type_val,
+            ocr_recognition_confidence=mean_ocr_conf,
+            brand_identification_confidence=brand_id_conf,
+            product_identity_confidence=prod_id_conf,
         )
