@@ -51,7 +51,7 @@ from backend.app.models.entities import (
     VideoJob,
 )
 from backend.app.services.catalog_eligibility import classify_merchandise_evidence
-from backend.app.services.gpu_coordinator import gpu_execution_lock
+from backend.app.services.gpu_coordinator import gpu_execution_lock, release_cuda_cache_safely
 from backend.app.services.hybrid_segmentation_service import HybridSegmentationService
 from backend.app.services.identity_engine import ProductIdentityEngine
 from backend.app.services.quality_engine import QualityAndReliabilityEngine, QualityThresholds
@@ -87,6 +87,49 @@ def detect_adversarial_ocr_manipulation(texts: List[str]) -> Optional[str]:
         if m:
             return f"Adversarial/manipulative OCR phrase detected: '{m.group(0)}'"
     return None
+
+
+def _sanitize_llm_escalation_reasons(reasons: List[str], ev: Dict[str, Any]) -> List[str]:
+    """
+    Filter out contradictory or negated boolean field names occasionally emitted by
+    small local LLMs (e.g. 'adversarial_ocr_detected' when adversarial_alert is None,
+    or 'adversarial_ocr_detected is false') so human-review reasons remain strictly factual.
+    """
+    product: Product = ev["product"]
+    cleaned: List[str] = []
+    for raw in reasons:
+        r = str(raw or "").strip()
+        if not r:
+            continue
+        low = r.lower()
+        # Drop negated boolean statements (e.g. "adversarial_ocr_detected is false", "not detected")
+        if re.search(r"\b(?:is\s+false|not\s+detected|no\s+adversarial)\b", low):
+            continue
+        # Drop false-positive claims that contradict deterministic evidence
+        if "adversarial" in low and not ev.get("adversarial_alert"):
+            continue
+        if "ambiguous" in low and "duplicate" in low and len(ev.get("ambiguous_dups") or []) == 0:
+            continue
+        if "conflict" in low and len(ev.get("conflicting_attrs") or []) == 0:
+            continue
+        if ("no ocr" in low or "has_ocr is false" in low) and ev.get("has_ocr"):
+            continue
+        if "identity confidence is not 1" in low and product.identity_confidence >= 0.70:
+            continue
+        cleaned.append(r)
+
+    if not cleaned:
+        if not product.is_verified_identity:
+            cleaned.append("Product identity unverified (requires human review)")
+        elif not ev.get("frame_quality_ok"):
+            cleaned.append("Frame quality below auto-acceptance threshold")
+        elif not ev.get("seg_ok"):
+            cleaned.append("Segmentation quality or mask agreement below threshold")
+        elif ev.get("ambiguous_dups"):
+            cleaned.append("Unresolved ambiguous duplicate candidates")
+        else:
+            cleaned.append("Escalated to human review due to unmet verification criteria")
+    return sorted(set(cleaned))
 
 
 def detect_available_ollama_models(base_url: Optional[str] = None, timeout_sec: float = 2.0) -> List[str]:
@@ -1475,7 +1518,7 @@ class ProductExtractionAgent:
 
         if tool_name == "escalate_to_human_review":
             req_esc: EscalateToHumanReviewArgs = parsed
-            dedup_reasons = sorted(set(req_esc.reasons))
+            dedup_reasons = _sanitize_llm_escalation_reasons(req_esc.reasons, ev)
             if ev["is_human_finalized"] or ev["has_human_corrections"]:
                 return (
                     (
@@ -1645,20 +1688,24 @@ class ProductExtractionAgent:
         timeout = float(self.policy.provider_timeout_sec)
         if self.agent_mode == AgentProviderMode.OLLAMA.value:
             base_url = str(getattr(settings, "agent_ollama_base_url", "http://127.0.0.1:11434")).rstrip("/")
-            num_gpu = int(getattr(settings, "agent_ollama_num_gpu", 20))
+            configured_gpu = int(getattr(settings, "agent_ollama_num_gpu", 20))
+            num_gpu = int(getattr(self, "_effective_ollama_num_gpu", configured_gpu))
             payload = {
                 "model": self.llm_model,
                 "messages": messages,
                 "tools": active_tools,
                 "stream": False,
+                "keep_alive": "5m",
                 "options": {"temperature": 0.0, "num_ctx": 2048, "num_gpu": num_gpu},
             }
             with httpx.Client(timeout=timeout) as client:
                 resp = client.post(f"{base_url}/api/chat", json=payload)
                 if resp.status_code in (500, 503):
-                    # Transient runner reload or VRAM split adjustment: retry once with conservative GPU layer count
-                    time.sleep(0.4)
-                    payload["options"] = {"temperature": 0.0, "num_ctx": 2048, "num_gpu": min(16, num_gpu)}
+                    # Transient runner reload or VRAM split adjustment: step down GPU layers and remember it
+                    time.sleep(0.35)
+                    fallback_gpu = min(16, max(8, num_gpu - 4))
+                    self._effective_ollama_num_gpu = fallback_gpu
+                    payload["options"] = {"temperature": 0.0, "num_ctx": 2048, "num_gpu": fallback_gpu}
                     resp = client.post(f"{base_url}/api/chat", json=payload)
                 resp.raise_for_status()
                 data = resp.json()
@@ -2502,9 +2549,17 @@ class ProductExtractionAgent:
         )
 
     def run_for_video_job(
-        self, db: Session, video_job_id: int
+        self,
+        db: Session,
+        video_job_id: int,
+        cancel_check: Optional[Callable[[], bool]] = None,
     ) -> List[AgentProductSummary]:
         """Execute stateful agent orchestration across all products extracted from `video_job_id`."""
+        from backend.app.services.video_pipeline_service import JobCancelledError
+
+        if self.agent_mode == AgentProviderMode.OLLAMA.value and self.llm_client is None:
+            release_cuda_cache_safely()
+
         products = list(
             db.scalars(
                 select(Product)
@@ -2517,5 +2572,9 @@ class ProductExtractionAgent:
         )
         summaries: List[AgentProductSummary] = []
         for prod in products:
+            if cancel_check is not None and cancel_check():
+                raise JobCancelledError(
+                    f"VideoJob {video_job_id} cancelled before agent processing product {prod.id}."
+                )
             summaries.append(self.process_product(db, prod))
         return summaries

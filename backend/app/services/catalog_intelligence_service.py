@@ -164,6 +164,7 @@ class CatalogIntelligenceService:
 
         # Step 1: Extract embeddings, color histograms, and OCR on representative observations
         obs_ocr_cache: Dict[int, List[OCRDetectionItem]] = {}
+        obs_prelim_cache: Dict[int, Any] = {}
         track_descriptors: List[TrackIdentityDescriptor] = []
         total_ocr_persisted = 0
         sorted_tracks = sorted(obs_by_track.items())
@@ -245,6 +246,7 @@ class CatalogIntelligenceService:
                         }
                     ],
                 )
+                obs_prelim_cache[rep_obs.id] = prelim
 
                 obs_feat_list.append(
                     ObservationIdentityFeatures(
@@ -374,6 +376,7 @@ class CatalogIntelligenceService:
                         anchor_feat.brand_candidate = prelim_extra.brand_candidate
                         anchor_feat.quantity_candidate = prelim_extra.quantity_or_weight
                         anchor_feat.barcode_value = prelim_extra.barcode_or_qr
+                        obs_prelim_cache[anchor_rep.id] = prelim_extra
                 finally:
                     if cap is not None:
                         cap.release()
@@ -433,21 +436,30 @@ class CatalogIntelligenceService:
                 rep_obs_in_cluster = [max(cluster_obs, key=lambda o: o.quality_score)]
 
             # Step 3: Run ProductUnderstandingEngine across all representative observations of this product
-            obs_inputs = [
-                {
-                    "observation_id": ro.id,
-                    "timestamp_sec": ro.timestamp_sec,
-                    "crop_image": ro.original_crop_path or ro.rgba_asset_path,
-                    "rgba_image": ro.rgba_asset_path or ro.original_crop_path,
-                    "detection_confidence": ro.detection_confidence,
-                    "precomputed_ocr": obs_ocr_cache.get(ro.id, []),
-                }
-                for ro in rep_obs_in_cluster
-            ]
-            understanding = self.understanding_engine.extract_product_understanding(
-                detected_category=cluster.primary_category,
-                observation_inputs=obs_inputs,
-            )
+            # Reuse cached single-observation understanding when cluster has 1 matching representative
+            # observation to avoid redundant disk image reads and color-histogram recomputation.
+            if (
+                len(rep_obs_in_cluster) == 1
+                and rep_obs_in_cluster[0].id in obs_prelim_cache
+                and rep_obs_in_cluster[0].coco_class_name == cluster.primary_category
+            ):
+                understanding = obs_prelim_cache[rep_obs_in_cluster[0].id]
+            else:
+                obs_inputs = [
+                    {
+                        "observation_id": ro.id,
+                        "timestamp_sec": ro.timestamp_sec,
+                        "crop_image": ro.original_crop_path or ro.rgba_asset_path,
+                        "rgba_image": ro.rgba_asset_path or ro.original_crop_path,
+                        "detection_confidence": ro.detection_confidence,
+                        "precomputed_ocr": obs_ocr_cache.get(ro.id, []),
+                    }
+                    for ro in rep_obs_in_cluster
+                ]
+                understanding = self.understanding_engine.extract_product_understanding(
+                    detected_category=cluster.primary_category,
+                    observation_inputs=obs_inputs,
+                )
 
             # Step 4: Evaluate Quality & Review Routing
             obs_decision_reports: List[ObservationDecisionReport] = []

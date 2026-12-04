@@ -241,7 +241,16 @@ export const ProductDetailPage: React.FC = () => {
 
           <div className="space-y-3">
             <SignalMeter label="Heuristic Pipeline Score" value={product.overall_confidence} />
-            <SignalMeter label="Identity Similarity Score" value={product.identity_confidence} />
+            <SignalMeter
+              label={product.is_verified_identity ? 'Verified Identity Confidence' : 'Track Visual Cohesion (Unverified)'}
+              value={product.identity_confidence}
+            />
+            {typeof (product.identity_evidence_json as Record<string, unknown> | undefined)?.product_identity_confidence === 'number' && (
+              <SignalMeter
+                label="Evidence Identity Confidence"
+                value={Number((product.identity_evidence_json as Record<string, unknown>).product_identity_confidence)}
+              />
+            )}
             <SignalMeter label="Segmentation Agreement IoU" value={product.segmentation_quality_score} />
             <SignalMeter label="OCR Signal Score" value={product.ocr_confidence} />
           </div>
@@ -271,23 +280,38 @@ export const ProductDetailPage: React.FC = () => {
 
           {duplicateCandidates.length > 0 && (
             <div className="space-y-2 pt-1">
-              <div className="text-xs font-semibold text-slate-300">Linked Duplicate Candidates</div>
-              {duplicateCandidates.map((d) => (
-                <div
-                  key={d.id}
-                  className="rounded-lg border border-slate-800 bg-[#070B14] p-2.5 text-[11px] space-y-1"
-                >
-                  <div className="flex justify-between font-mono text-white">
-                    <span>
-                      P#{d.product_a_id} ↔ P#{d.product_b_id}
-                    </span>
-                    <span>sim {d.composite_similarity.toFixed(2)}</span>
+              <div className="flex items-center justify-between">
+                <div className="text-xs font-semibold text-slate-300">Linked Duplicate Candidates</div>
+                <Link to="/review" className="text-[11px] text-[#D4FF00] hover:underline font-mono">
+                  Resolve in Review →
+                </Link>
+              </div>
+              {duplicateCandidates.map((d) => {
+                const peerId = d.product_a_id === product.id ? d.product_b_id : d.product_a_id;
+                return (
+                  <div
+                    key={d.id}
+                    className="rounded-lg border border-slate-800 bg-[#070B14] p-2.5 text-[11px] space-y-1"
+                  >
+                    <div className="flex justify-between font-mono text-white">
+                      <span>
+                        P#{d.product_a_id} ↔{' '}
+                        {peerId ? (
+                          <Link to={`/products/${peerId}`} className="text-sky-300 hover:underline">
+                            P#{peerId}
+                          </Link>
+                        ) : (
+                          `P#${d.product_b_id}`
+                        )}
+                      </span>
+                      <span>sim {d.composite_similarity.toFixed(2)}</span>
+                    </div>
+                    <div className="text-slate-400">
+                      {d.resolution_action ? `Resolved: ${d.resolution_action}` : d.decision}
+                    </div>
                   </div>
-                  <div className="text-slate-400">
-                    {d.resolution_action ? `Resolved: ${d.resolution_action}` : d.decision}
-                  </div>
-                </div>
-              ))}
+                );
+              })}
             </div>
           )}
         </section>

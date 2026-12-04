@@ -302,11 +302,17 @@ class PersistentVideoWorker:
 
     @staticmethod
     def _is_job_cancelled(db: Session, job_id: int) -> bool:
-        db.expire_all()
-        job = db.get(VideoJob, job_id)
-        if job is None:
+        """
+        Check cancellation via a lightweight scalar query WITHOUT calling `db.expire_all()`,
+        so in-flight uncommitted ORM attribute updates on `ProductObservation` / `Product`
+        are never discarded mid-stage.
+        """
+        row = db.execute(
+            select(VideoJob.status, VideoJob.current_stage).where(VideoJob.id == job_id)
+        ).first()
+        if row is None:
             return True
-        return job.status == JobStatus.CANCELLED or job.current_stage == "CANCELLING"
+        return row[0] == JobStatus.CANCELLED or row[1] == "CANCELLING"
 
     def _finalize_cancelled_job(self, db: Session, job_id: int, job_start: float) -> None:
         job = db.get(VideoJob, job_id)
@@ -403,6 +409,7 @@ class PersistentVideoWorker:
             logger.info(f"[job_id={job_id} worker={self.worker_id}] Stage=VIDEO_DETECTION_TRACKING_AND_SEGMENTATION")
 
             job_frame_cache = BoundedFrameCache(max_memory_mb=settings.frame_cache_max_mb)
+            cancel_cb = lambda: self._is_job_cancelled(db, job_id)
             try:
                 t_stage1 = time.perf_counter()
                 self._pipeline_svc.process_video(
@@ -420,6 +427,7 @@ class PersistentVideoWorker:
                     catalog_mode=catalog_mode,
                     uniform_coverage=True,
                     frame_cache=job_frame_cache,
+                    cancel_check=cancel_cb,
                 )
                 seg_ms = round((time.perf_counter() - t_stage1) * 1000.0, 1)
 
@@ -443,10 +451,14 @@ class PersistentVideoWorker:
                     db=db,
                     video_job_id=job.id,
                     frame_cache=job_frame_cache,
+                    cancel_check=cancel_cb,
                 )
                 cat_ms = round((time.perf_counter() - t_stage2) * 1000.0, 1)
             finally:
                 job_frame_cache.clear()
+                if self._pipeline_svc is not None:
+                    self._pipeline_svc.last_frame_cache = None
+                release_cuda_cache_safely()
 
             if self._is_job_cancelled(db, job_id):
                 self._finalize_cancelled_job(db, job_id, job_start)
@@ -464,7 +476,7 @@ class PersistentVideoWorker:
             logger.info(f"[job_id={job_id} worker={self.worker_id}] Stage=AGENTIC_ORCHESTRATION (catalog_ms={cat_ms})")
 
             t_stage3 = time.perf_counter()
-            self._agent.run_for_video_job(db=db, video_job_id=job.id)
+            self._agent.run_for_video_job(db=db, video_job_id=job.id, cancel_check=cancel_cb)
             agent_ms = round((time.perf_counter() - t_stage3) * 1000.0, 1)
 
             if self._is_job_cancelled(db, job_id):

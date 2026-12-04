@@ -663,3 +663,59 @@ def test_human_approved_product_is_immutable_across_all_agent_modes_and_timeouts
         assert prod.review_reason == "Approved after manual label check"
     finally:
         db.close()
+
+
+def test_sanitize_llm_escalation_reasons_and_agent_cancellation(tmp_path: Path):
+    from backend.app.agents.extraction_agent import _sanitize_llm_escalation_reasons
+    from backend.app.services.video_pipeline_service import JobCancelledError
+
+    engine, SessionFactory = _make_sqlite_session(tmp_path)
+    db = SessionFactory()
+    try:
+        job = VideoJob(
+            filename="cancel_agent.mp4",
+            original_filename="cancel_agent.mp4",
+            file_path=str(tmp_path / "cancel_agent.mp4"),
+            file_size_bytes=512,
+            status=JobStatus.PROCESSING,
+        )
+        db.add(job)
+        db.flush()
+        prod = Product(
+            canonical_name="Unverified Bottle",
+            category="bottle",
+            brand="unknown",
+            is_verified_identity=False,
+            review_status=ReviewStatus.PENDING_REVIEW,
+            identity_confidence=0.92,
+            primary_video_job_id=job.id,
+        )
+        db.add(prod)
+        db.commit()
+
+        ev = {
+            "product": prod,
+            "adversarial_alert": None,
+            "ambiguous_dups": [],
+            "conflicting_attrs": [],
+            "has_ocr": True,
+            "frame_quality_ok": True,
+            "seg_ok": True,
+        }
+        cleaned = _sanitize_llm_escalation_reasons(
+            [
+                "adversarial_ocr_detected",
+                "adversarial_ocr_detected is false",
+                "ambiguous_duplicates",
+                "No OCR data available",
+                "Identity confidence is not 1.0",
+            ],
+            ev,
+        )
+        assert cleaned == ["Product identity unverified (requires human review)"]
+
+        agent = ProductExtractionAgent(agent_mode="policy")
+        with pytest.raises(JobCancelledError):
+            agent.run_for_video_job(db=db, video_job_id=job.id, cancel_check=lambda: True)
+    finally:
+        db.close()
