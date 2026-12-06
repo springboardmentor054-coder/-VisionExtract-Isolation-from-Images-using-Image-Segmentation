@@ -278,6 +278,80 @@ export const ProductDetailPage: React.FC = () => {
             </div>
           )}
 
+          {(() => {
+            const ev = (product.identity_evidence_json ?? {}) as Record<string, unknown>;
+            const rawDetCls = typeof ev.raw_detector_class === 'string' ? ev.raw_detector_class : null;
+            const rawDetConf = typeof ev.raw_detector_confidence === 'number' ? ev.raw_detector_confidence : null;
+            const detSource = typeof ev.detector_source === 'string' ? ev.detector_source : null;
+            const idStatus = typeof ev.product_identity_status === 'string' ? ev.product_identity_status : null;
+            const visRec = (ev.visual_recognition && typeof ev.visual_recognition === 'object'
+              ? ev.visual_recognition
+              : null) as Record<string, unknown> | null;
+            const top3 = Array.isArray(visRec?.top3_candidates)
+              ? (visRec.top3_candidates as Array<{ label: string; similarity: number }>)
+              : [];
+
+            if (!rawDetCls && !visRec) return null;
+            return (
+              <div className="rounded-lg border border-slate-800 bg-[#070B14] p-3 text-xs space-y-2">
+                <div className="text-[11px] font-semibold uppercase tracking-wider text-slate-400">
+                  Recognition Provenance
+                </div>
+                {rawDetCls && (
+                  <div className="flex justify-between font-mono">
+                    <span className="text-slate-400">Raw Detector</span>
+                    <span className="text-slate-200">
+                      {rawDetCls}
+                      {rawDetConf !== null ? ` (${(rawDetConf * 100).toFixed(1)}%)` : ''}
+                    </span>
+                  </div>
+                )}
+                {detSource && (
+                  <div className="flex justify-between font-mono">
+                    <span className="text-slate-400">Detector Source</span>
+                    <span className="text-slate-300">{detSource}</span>
+                  </div>
+                )}
+                {idStatus && (
+                  <div className="flex justify-between font-mono">
+                    <span className="text-slate-400">Identity Status</span>
+                    <span className="text-amber-300">{idStatus}</span>
+                  </div>
+                )}
+                {visRec && Boolean(visRec.available) && (
+                  <div className="pt-1.5 border-t border-slate-800 space-y-1">
+                    <div className="flex justify-between font-mono">
+                      <span className="text-slate-400">Visual Recognizer</span>
+                      <span className="text-violet-300">
+                        {String(visRec.accepted_category || 'uncertain')} ({String(visRec.device || 'cpu')})
+                      </span>
+                    </div>
+                    {typeof visRec.effective_margin === 'number' && (
+                      <div className="flex justify-between font-mono text-[11px]">
+                        <span className="text-slate-500">Top-1 Margin</span>
+                        <span className="text-slate-300">+{Number(visRec.effective_margin).toFixed(4)}</span>
+                      </div>
+                    )}
+                    {top3.length > 0 && (
+                      <div className="space-y-0.5 pt-1">
+                        <div className="text-[10px] uppercase text-slate-500">CLIP Top-3 Candidates</div>
+                        {top3.map((c, idx) => (
+                          <div key={`${c.label}-${idx}`} className="flex justify-between font-mono text-[11px]">
+                            <span className="text-slate-300">{c.label}</span>
+                            <span className="text-slate-400">{Number(c.similarity).toFixed(4)}</span>
+                          </div>
+                        ))}
+                      </div>
+                    )}
+                    {typeof visRec.uncertainty_reason === 'string' && visRec.uncertainty_reason && (
+                      <div className="text-[11px] text-amber-300/90 pt-1">{visRec.uncertainty_reason}</div>
+                    )}
+                  </div>
+                )}
+              </div>
+            );
+          })()}
+
           {duplicateCandidates.length > 0 && (
             <div className="space-y-2 pt-1">
               <div className="flex items-center justify-between">

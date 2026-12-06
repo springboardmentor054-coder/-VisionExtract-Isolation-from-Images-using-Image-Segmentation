@@ -1699,6 +1699,35 @@ class ProductUnderstandingEngine:
             )
         )
 
+        # Detect OCR-vs-detector domain contradictions on high-confusion COCO geometric proxy classes
+        # (e.g., optics/eyewear case or power adapter misclassified by COCO-80 as 'remote' or 'mouse')
+        ocr_joined_low = " ".join(
+            (it.normalized_text or "").lower() for it in all_ocr_items if it.normalized_text
+        )
+        _PROXY_CONTRADICTION_CUES = {
+            "remote": ("optical", "opticals", "eyewear", "glasses", "specs", "spectacle", "charger", "adapter", "cosmetic", "cream", "lotion"),
+            "mouse": ("optical", "opticals", "eyewear", "glasses", "specs", "soap", "cream", "balm", "lotion"),
+            "cell phone": ("optical", "opticals", "eyewear", "glasses", "soap", "chocolate", "biscuit", "tea", "coffee"),
+        }
+        if cat_val in _PROXY_CONTRADICTION_CUES and ocr_joined_low:
+            matched_cue = next(
+                (cue for cue in _PROXY_CONTRADICTION_CUES[cat_val] if re.search(rf"\b{re.escape(cue)}\b", ocr_joined_low)),
+                None,
+            )
+            if matched_cue is not None:
+                contradiction_msg = (
+                    f"OCR packaging cue '{matched_cue}' contradicts COCO proxy detector class '{cat_val}'; "
+                    f"withholding forced category name as 'unidentified_product' for human review."
+                )
+                conflict_reasons.append(contradiction_msg)
+                attributes["detected_category"].has_conflict = True
+                attributes["detected_category"].conflict_details = {
+                    "raw_detector_class": cat_val,
+                    "contradicting_ocr_cue": matched_cue,
+                }
+                cat_val = "unidentified_product"
+                attributes["detected_category"].attribute_value = "unidentified_product"
+
         # Compute separated product_identity_confidence
         if is_verified_id:
             signals = [s for s in (brand_id_conf, attributes["barcode_or_qr"].confidence_score, attributes["quantity_or_weight"].confidence_score) if s > 0]

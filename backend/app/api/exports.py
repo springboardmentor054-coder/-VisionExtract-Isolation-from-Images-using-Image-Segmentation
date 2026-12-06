@@ -72,6 +72,7 @@ def _serialize_product_export(p: Product) -> Dict[str, Any]:
         "representative_image_path": p.representative_image_path,
         "primary_rgba_asset_id": primary_rgba.id if primary_rgba else None,
         "ai_initial_predictions": p.ai_initial_attributes_json,
+        "identity_evidence": p.identity_evidence_json,
         "attributes": p.attributes_json,
         "assets": [
             {
@@ -141,12 +142,19 @@ def export_catalog_csv(
         "identity_confidence",
         "ocr_confidence",
         "segmentation_quality_score",
+        "raw_detector_class",
+        "raw_detector_confidence",
+        "detector_source",
+        "product_identity_status",
+        "visual_recognition_category",
         "representative_image_path",
         "review_reason",
     ]
     writer = csv.DictWriter(buf, fieldnames=fieldnames)
     writer.writeheader()
     for p in products:
+        ev = p.identity_evidence_json or {}
+        vis_rec = ev.get("visual_recognition") if isinstance(ev.get("visual_recognition"), dict) else {}
         writer.writerow(
             {
                 "id": p.id,
@@ -170,6 +178,11 @@ def export_catalog_csv(
                 "identity_confidence": p.identity_confidence,
                 "ocr_confidence": p.ocr_confidence,
                 "segmentation_quality_score": p.segmentation_quality_score,
+                "raw_detector_class": ev.get("raw_detector_class") or "",
+                "raw_detector_confidence": ev.get("raw_detector_confidence") if ev.get("raw_detector_confidence") is not None else "",
+                "detector_source": ev.get("detector_source") or "",
+                "product_identity_status": ev.get("product_identity_status") or "",
+                "visual_recognition_category": vis_rec.get("accepted_category") or "",
                 "representative_image_path": p.representative_image_path or "",
                 "review_reason": p.review_reason or "",
             }

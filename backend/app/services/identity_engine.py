@@ -92,6 +92,8 @@ class ObservationIdentityFeatures:
     barcode_value: str = "unknown"
     dominant_color: str = "unknown"
     frame_bboxes: Dict[int, Tuple[float, float, float, float]] = field(default_factory=dict)
+    raw_detector_class: str = "unknown"
+    raw_detector_confidence: float = 0.0
     rgba_or_crop_path: Optional[str] = None
 
 
@@ -117,6 +119,8 @@ class TrackIdentityDescriptor:
     barcode_value: str = "unknown"
     dominant_color: str = "unknown"
     frame_bboxes: Dict[int, Tuple[float, float, float, float]] = field(default_factory=dict)
+    raw_detector_class: str = "unknown"
+    raw_detector_confidence: float = 0.0
 
 
 @dataclass
@@ -474,7 +478,14 @@ class ProductIdentityEngine:
         ]
         intra_cohesion = float(np.mean(cohesion_scores)) if cohesion_scores else 1.0
 
-        # Weighted category reconciliation & V3 uncertainty gate
+        # Weighted category reconciliation & V3/V4 uncertainty gate
+        raw_det_cat = sorted_obs[0].coco_class_name
+        max_det_conf = max((float(o.detection_confidence) for o in sorted_obs), default=0.0)
+        mean_det_conf = (
+            float(np.mean([float(o.detection_confidence) for o in sorted_obs]))
+            if sorted_obs
+            else 0.0
+        )
         if settings.enable_v3_reconciliation:
             cat_weights: Dict[str, float] = {}
             for o in sorted_obs:
@@ -485,11 +496,11 @@ class ProductIdentityEngine:
                 cat_weights[c] = cat_weights.get(c, 0.0) + w
 
             has_any_ocr = any(len(o.ocr_tokens) > 0 for o in sorted_obs)
-            max_det_conf = max((float(o.detection_confidence) for o in sorted_obs), default=0.0)
 
             if cat_weights:
                 total_w = float(sum(cat_weights.values()))
                 top_cat, top_w = max(cat_weights.items(), key=lambda kv: kv[1])
+                raw_det_cat = top_cat
                 top_ratio = top_w / max(1e-6, total_w)
 
                 # Incompatible non-trivial secondary class inside the same track
@@ -501,10 +512,13 @@ class ProductIdentityEngine:
                 )
                 # Generic ambiguous small-object proxy instability (e.g., remote/mouse flip)
                 generic_swap = set(cat_weights.keys()) <= {"remote", "mouse"} and len(cat_weights) > 1 and top_ratio < 0.70
-                # Weak unverified proxy guess on non-standard shapes (e.g., coaster/blister pack/pouch)
+                # High-confusion COCO-80 geometric proxy classes (rectangular cases, optics boxes,
+                # pouches, adapters frequently fire as remote/mouse/cell phone/book at 0.50-0.80).
+                # Without corroborating OCR/packaging text or decisive confidence (>=0.85 max & >=0.75 mean),
+                # withhold forced product naming and preserve raw_detector_class for human review.
                 weak_proxy_guess = (
                     top_cat in {"cell phone", "remote", "mouse", "book"}
-                    and max_det_conf < 0.55
+                    and (max_det_conf < 0.85 or mean_det_conf < 0.75)
                     and not has_any_ocr
                 )
                 if (has_incompat_conflict and top_ratio < 0.62) or generic_swap or weak_proxy_guess:
@@ -516,6 +530,7 @@ class ProductIdentityEngine:
         else:
             cats = [o.coco_class_name for o in sorted_obs if o.coco_class_name != "unknown"]
             majority_cat = max(set(cats), key=cats.count) if cats else sorted_obs[0].coco_class_name
+            raw_det_cat = majority_cat
 
         # Aggregate OCR tokens, brand, quantity, barcode, color
         all_tokens: List[str] = []
@@ -548,6 +563,8 @@ class ProductIdentityEngine:
             barcode_value=barcodes[0] if barcodes else "unknown",
             dominant_color=max(set(colors), key=colors.count) if colors else "unknown",
             frame_bboxes={o.frame_index: o.bbox_xyxy for o in sorted_obs},
+            raw_detector_class=raw_det_cat,
+            raw_detector_confidence=round(max_det_conf, 4),
         )
 
     def evaluate_pair(
@@ -923,9 +940,17 @@ class ProductIdentityEngine:
             review_reasons_list = list(ambiguous_reasons)
             if settings.enable_v3_reconciliation and rep_member.coco_class_name == "unidentified_product":
                 needs_id_review = True
-                review_reasons_list.append(
-                    "Low-confidence or ambiguous category classified as 'unidentified_product' for human review."
-                )
+                raw_cls = getattr(rep_member, "raw_detector_class", "unknown")
+                raw_cf = float(getattr(rep_member, "raw_detector_confidence", 0.0))
+                if raw_cls and raw_cls not in ("unknown", "unidentified_product"):
+                    review_reasons_list.append(
+                        f"High-confusion COCO proxy class '{raw_cls}' (max_conf={raw_cf:.2f}) lacked corroborating "
+                        f"OCR/brand/barcode evidence; withheld as 'unidentified_product' for human review."
+                    )
+                else:
+                    review_reasons_list.append(
+                        "Low-confidence or ambiguous category classified as 'unidentified_product' for human review."
+                    )
 
             identity_clusters.append(
                 ProductIdentityCluster(
@@ -947,6 +972,8 @@ class ProductIdentityEngine:
                             float(np.mean([m.intra_track_cohesion for m in members])), 4
                         ),
                         "ambiguous_candidates_count": len(ambiguous_reasons),
+                        "raw_detector_class": getattr(rep_member, "raw_detector_class", rep_member.coco_class_name),
+                        "raw_detector_confidence": float(getattr(rep_member, "raw_detector_confidence", 0.0)),
                     },
                 )
             )

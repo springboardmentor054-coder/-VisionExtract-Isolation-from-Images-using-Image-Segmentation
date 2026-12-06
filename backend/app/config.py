@@ -84,6 +84,12 @@ class Settings(BaseSettings):
     enable_openvocab_fallback: bool = True
     openvocab_conf_threshold: float = 0.25
     enable_v3_reconciliation: bool = True
+    enable_clip_visual_recognition: bool = True
+    clip_cache_dir: Path = PROJECT_ROOT / "checkpoints" / "clip"
+    clip_model_name: str = "ViT-B/32"
+    clip_device: str = "cpu"  # "cpu" (default, 0 MB extra GPU VRAM) | "cuda"
+    clip_min_similarity: float = 0.30
+    clip_min_margin: float = 0.015
     yolo_tracker_config: str = str(Path(__file__).resolve().parent / "botsort_sparse.yaml")
     detector_mode: str = "coco_seg"  # "coco_seg" (default) | "retail_detector" | "hybrid_detector_segmenter" | "retail_seg"
     yolo_default_conf: float = 0.20

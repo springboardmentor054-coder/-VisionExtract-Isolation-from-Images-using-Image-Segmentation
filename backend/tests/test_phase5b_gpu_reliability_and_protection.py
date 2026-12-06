@@ -77,6 +77,7 @@ class _DummyUNetPipeline:
         self.mode = mode
         self.device = "cpu"
         self.model = None
+        self.image_size = 256
 
     def segment_array(self, roi_rgb: np.ndarray, **kwargs: Any):
         h, w = roi_rgb.shape[:2]
@@ -719,3 +720,71 @@ def test_sanitize_llm_escalation_reasons_and_agent_cancellation(tmp_path: Path):
             agent.run_for_video_job(db=db, video_job_id=job.id, cancel_check=lambda: True)
     finally:
         db.close()
+
+
+def test_coco_proxy_uncertainty_gate_and_ocr_contradiction_withhold_remote_mislabel():
+    from backend.app.services.identity_engine import (
+        ObservationIdentityFeatures,
+        ProductIdentityEngine,
+    )
+    from backend.app.services.understanding_engine import (
+        OCRDetectionItem,
+        ProductUnderstandingEngine,
+    )
+
+    id_eng = ProductIdentityEngine(unet_pipeline=_DummyUNetPipeline())
+    emb = np.ones(512, dtype=np.float32) / np.sqrt(512.0)
+    hist = np.ones(144, dtype=np.float32) / 144.0
+
+    # Mirrors Track #10 optics box in WhatsApp video: YOLO11s-seg 'remote' at 0.54/0.78/0.50/0.49, no OCR
+    obs = [
+        ObservationIdentityFeatures(
+            observation_id=100 + i,
+            video_job_id=1,
+            track_id=10,
+            frame_index=54 + i * 18,
+            timestamp_sec=1.8 + i * 0.6,
+            bbox_xyxy=(220.0, 410.0, 410.0, 565.0),
+            coco_class_name="remote",
+            detection_confidence=cf,
+            quality_score=0.72,
+            visual_embedding=emb,
+            color_histogram=hist,
+            ocr_tokens=[],
+            dominant_color="gray",
+        )
+        for i, cf in enumerate((0.54, 0.78, 0.50, 0.489))
+    ]
+    desc = id_eng.build_track_descriptor(track_id=10, obs_features=obs)
+    assert desc.coco_class_name == "unidentified_product"
+    assert desc.raw_detector_class == "remote"
+    assert desc.raw_detector_confidence == pytest.approx(0.78, abs=1e-4)
+
+    # OCR-vs-detector domain contradiction: 'OPTICALS' cue contradicts COCO 'remote'
+    u_eng = ProductUnderstandingEngine()
+    res = u_eng.extract_product_understanding(
+        detected_category="remote",
+        observation_inputs=[
+            {
+                "observation_id": 101,
+                "timestamp_sec": 2.4,
+                "crop_image": None,
+                "rgba_image": None,
+                "detection_confidence": 0.78,
+                "precomputed_ocr": [
+                    OCRDetectionItem(
+                        raw_text="OPTICALS",
+                        normalized_text="opticals",
+                        confidence=0.82,
+                        bbox_polygon=[[0, 0], [10, 0], [10, 10], [0, 10]],
+                        source_observation_id=101,
+                        source_timestamp_sec=2.4,
+                    )
+                ],
+            }
+        ],
+    )
+    assert res.detected_category == "unidentified_product"
+    assert "Remote" not in res.product_name_candidate
+    assert res.has_attribute_conflicts is True
+    assert res.attributes["detected_category"].has_conflict is True

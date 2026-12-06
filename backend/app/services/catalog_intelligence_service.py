@@ -59,6 +59,12 @@ from backend.app.services.video_pipeline_service import (
     update_job_progress_monotonic,
 )
 from backend.app.services.video_service import BoundedFrameCache
+from backend.app.services.visual_recognizer import (
+    HIGH_CONFUSION_PROXY_CLASSES,
+    VisualProductRecognizer,
+    VisualRecognitionResult,
+    get_visual_product_recognizer,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -89,10 +95,12 @@ class CatalogIntelligenceService:
         identity_engine: Optional[ProductIdentityEngine] = None,
         understanding_engine: Optional[ProductUnderstandingEngine] = None,
         quality_engine: Optional[QualityAndReliabilityEngine] = None,
+        visual_recognizer: Optional[VisualProductRecognizer] = None,
     ):
         self.identity_engine = identity_engine or ProductIdentityEngine()
         self.understanding_engine = understanding_engine or ProductUnderstandingEngine()
         self.quality_engine = quality_engine or QualityAndReliabilityEngine()
+        self._visual_recognizer = visual_recognizer
 
     def build_products_for_video_job(
         self,
@@ -435,13 +443,66 @@ class CatalogIntelligenceService:
             if not rep_obs_in_cluster:
                 rep_obs_in_cluster = [max(cluster_obs, key=lambda o: o.quality_score)]
 
+            # Step 2.5: Visual Product Recognition (OpenAI CLIP ViT-B/32) on uncertain or
+            # high-confusion proxy clusters only — never degrades strong non-proxy detections.
+            raw_det_cls = str(
+                (cluster.evidence or {}).get("raw_detector_class") or cluster.primary_category
+            )
+            raw_det_conf = float(
+                (cluster.evidence or {}).get(
+                    "raw_detector_confidence",
+                    max((float(o.detection_confidence) for o in cluster_obs), default=0.0),
+                )
+            )
+            is_openvocab_src = any((o.coco_class_id or 0) >= 9000 for o in cluster_obs)
+            detector_source_label = "yoloe_openvocab" if is_openvocab_src else "yolo11s_seg_coco80"
+
+            effective_category = cluster.primary_category
+            visual_rec_result: Optional[VisualRecognitionResult] = None
+            visual_rec_upgraded = False
+            cluster_ocr_tokens = [
+                item.normalized_text
+                for ro in rep_obs_in_cluster
+                for item in obs_ocr_cache.get(ro.id, [])
+            ]
+            should_run_visual_rec = settings.enable_clip_visual_recognition and (
+                cluster.primary_category == "unidentified_product"
+                or raw_det_cls.strip().lower() in HIGH_CONFUSION_PROXY_CLASSES
+            )
+            if should_run_visual_rec:
+                recognizer = self._visual_recognizer or get_visual_product_recognizer()
+                rep_img_paths = [
+                    str(ro.rgba_asset_path or ro.original_crop_path)
+                    for ro in rep_obs_in_cluster
+                    if (ro.rgba_asset_path or ro.original_crop_path)
+                ]
+                if rep_img_paths:
+                    visual_rec_result = recognizer.recognize_product_crops(
+                        image_paths=rep_img_paths,
+                        raw_detector_class=raw_det_cls,
+                        raw_detector_confidence=raw_det_conf,
+                        ocr_tokens=cluster_ocr_tokens,
+                    )
+                    if visual_rec_result.available and visual_rec_result.accepted_category:
+                        if cluster.primary_category == "unidentified_product":
+                            effective_category = visual_rec_result.accepted_category
+                            visual_rec_upgraded = True
+                        elif (
+                            not cluster_ocr_tokens
+                            and visual_rec_result.margin_vs_detector_class is not None
+                            and visual_rec_result.margin_vs_detector_class >= 0.03
+                            and visual_rec_result.accepted_category != cluster.primary_category
+                        ):
+                            effective_category = visual_rec_result.accepted_category
+                            visual_rec_upgraded = True
+
             # Step 3: Run ProductUnderstandingEngine across all representative observations of this product
             # Reuse cached single-observation understanding when cluster has 1 matching representative
             # observation to avoid redundant disk image reads and color-histogram recomputation.
             if (
                 len(rep_obs_in_cluster) == 1
                 and rep_obs_in_cluster[0].id in obs_prelim_cache
-                and rep_obs_in_cluster[0].coco_class_name == cluster.primary_category
+                and rep_obs_in_cluster[0].coco_class_name == effective_category
             ):
                 understanding = obs_prelim_cache[rep_obs_in_cluster[0].id]
             else:
@@ -457,7 +518,7 @@ class CatalogIntelligenceService:
                     for ro in rep_obs_in_cluster
                 ]
                 understanding = self.understanding_engine.extract_product_understanding(
-                    detected_category=cluster.primary_category,
+                    detected_category=effective_category,
                     observation_inputs=obs_inputs,
                 )
 
@@ -510,7 +571,7 @@ class CatalogIntelligenceService:
             quality_report = self.quality_engine.evaluate_product_record(
                 observation_reports=obs_decision_reports,
                 identity_confidence=cluster.identity_confidence,
-                needs_identity_review=cluster.needs_identity_review,
+                needs_identity_review=cluster.needs_identity_review or visual_rec_upgraded,
                 identity_review_reasons=cluster.review_reasons,
                 mean_ocr_confidence=understanding.mean_ocr_confidence,
                 is_verified_identity=understanding.is_verified_identity,
@@ -575,6 +636,45 @@ class CatalogIntelligenceService:
                 "has_conflict": False,
             }
 
+            if visual_rec_result is not None and visual_rec_result.available:
+                attrs_summary_dict["visual_category_recognition"] = {
+                    "value": visual_rec_result.accepted_category or "uncertain",
+                    "is_known": bool(visual_rec_result.accepted_category),
+                    "is_verified_identity": False,
+                    "confidence": round(float(visual_rec_result.top1_similarity), 4),
+                    "method": visual_rec_result.model_name,
+                    "source_observation_id": cluster.representative_observation_id,
+                    "source_timestamp_sec": gate_obs.timestamp_sec,
+                    "evidence": (
+                        f"top1={visual_rec_result.top1_label} ({visual_rec_result.top1_similarity:.3f}), "
+                        f"margin={visual_rec_result.effective_margin:.4f}, "
+                        f"frames={visual_rec_result.frames_evaluated}, "
+                        f"consistency={visual_rec_result.frame_consistency:.2f}"
+                        + (
+                            f"; {visual_rec_result.uncertainty_reason}"
+                            if visual_rec_result.uncertainty_reason
+                            else ""
+                        )
+                    ),
+                    "has_conflict": bool(
+                        visual_rec_upgraded and raw_det_cls.lower() != effective_category.lower()
+                    ),
+                }
+
+            product_identity_status = (
+                "VERIFIED"
+                if understanding.is_verified_identity
+                else (
+                    "UNCERTAIN_PROXY"
+                    if understanding.detected_category == "unidentified_product"
+                    else (
+                        "VISUALLY_RECOGNIZED_UNVERIFIED"
+                        if visual_rec_upgraded
+                        else "UNVERIFIED_CANDIDATE"
+                    )
+                )
+            )
+
             product_row = Product(
                 sku_code=None,  # Never fabricate SKU codes
                 canonical_name=understanding.product_name_candidate,
@@ -614,11 +714,23 @@ class CatalogIntelligenceService:
                 identity_evidence_json={
                     **cluster.evidence,
                     "catalog_role": "CATALOG_CANDIDATE",
+                    "raw_detector_class": raw_det_cls,
+                    "raw_detector_confidence": round(raw_det_conf, 4),
+                    "detector_source": detector_source_label,
+                    "object_category": understanding.detected_category,
+                    "product_identity_status": product_identity_status,
+                    "product_model": "unknown",
+                    "sku": "unknown",
                     "merchandise_classification": merch_cls.role,
                     "merchandise_reason": merch_cls.reason,
                     "ocr_recognition_confidence": understanding.ocr_recognition_confidence,
                     "brand_identification_confidence": understanding.brand_identification_confidence,
                     "product_identity_confidence": understanding.product_identity_confidence,
+                    "visual_recognition": (
+                        visual_rec_result.to_evidence_dict()
+                        if visual_rec_result is not None
+                        else None
+                    ),
                 },
                 quality_summary_json=quality_report.telemetry_summary,
                 review_status=quality_report.review_status,
